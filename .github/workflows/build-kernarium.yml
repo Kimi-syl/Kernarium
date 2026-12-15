@@ -54,6 +54,9 @@ jobs:
           cmake --version
           python3 --version
 
+      - name: Install Python modules for Mesa
+        run: python3 -m pip install --break-system-packages mako packaging pyyaml
+
       - name: Git identity (patch replay refuses placeholder authors)
         run: |
           git config --global user.name "Kimi-syl"
