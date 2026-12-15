@@ -1,0 +1,202 @@
+name: Build Kernarium IPA (unsigned)
+
+# Builds the Kernarium app (not Andarium) from this fork and produces an
+# unsigned, sideloadable IPA for AltStore/SideStore re-signing.
+# Place at .github/workflows/build-kernarium.yml in the fork.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-kernarium.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-kernarium
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Xcode 27 / iOS 26 SDK runner (deployment target is iOS 26.0).
+    runs-on: xcode-27
+    timeout-minutes: 360
+    env:
+      # Keep every build input under the workspace so paths are stable.
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+    steps:
+      - name: Check out fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          df -h .
+
+      - name: Install host prerequisites
+        # dependencies/README.md "Host prerequisites": CMake 3.27+, Ninja,
+        # GNU Make, Meson, Python 3.11+, pkg-config, rsync, Autoconf,
+        # Automake, gettext, GNU libtool, gperf, groff. Plus LLVM for
+        # llvm-objcopy (kernel publish step) and a modern bison/flex if
+        # the kernel build asks for them.
+        run: |
+          brew update
+          brew install cmake ninja meson pkg-config autoconf automake \
+            gettext libtool gperf groff gnu-make llvm python@3.13
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix python@3.13)/libexec/bin" >> "$GITHUB_PATH"
+          cmake --version
+          python3 --version
+
+      - name: Git identity (patch replay refuses placeholder authors)
+        run: |
+          git config --global user.name "Kimi-syl"
+          git config --global user.email "kimi-syl@users.noreply.github.com"
+
+      - name: Download Metal Toolchain (Apple GPU dependency build)
+        run: xcodebuild -downloadComponent MetalToolchain || true
+
+      - name: Create case-sensitive volume for kernel source
+        # Kernel source must live on a case-sensitive filesystem
+        # (kernel/mainline-6.18/README.md). GitHub macOS runners use a
+        # case-insensitive APFS volume by default.
+        run: |
+          hdiutil create -size 60g -fs "Case-sensitive APFS" \
+            -volname KernariumCS "$RUNNER_TEMP/kernarium-cs.sparseimage"
+          hdiutil attach "$RUNNER_TEMP/kernarium-cs.sparseimage"
+          mkdir -p /Volumes/KernariumCS/linux \
+                   /Volumes/KernariumCS/build-linux \
+                   /Volumes/KernariumCS/build-android
+          printf 'UML_KERNEL_SOURCE_DIR=/Volumes/KernariumCS/linux\n' \
+            > kernel/mainline-6.18/source-location.conf
+          cat kernel/mainline-6.18/source-location.conf
+
+      # ---- External dependencies (only prepare.sh touches the network) ----
+      - name: Prepare dependency sources
+        run: |
+          dependencies/prepare.sh --product apple-gpu-vulkan-experiment
+          dependencies/prepare.sh --product ios-network
+          dependencies/prepare.sh --product kernel-host-tools
+          dependencies/prepare.sh \
+            --archive-manifest dependencies/kernel-host-tools/archives.tsv
+
+      - name: Build kernel host tools (pahole + static libelf for BTF)
+        run: dependencies/build-kernel-host-tools.sh
+
+      - name: Build Apple GPU prefix (Mesa KosmicKrisp/Zink, iOS device)
+        # Default prefix: .build/dependencies/apple-gpu-vulkan-experiment/ios-device-arm64
+        # which is exactly what the kernarium-ios-device preset consumes.
+        run: dependencies/build-apple-gpu.sh --platform ios
+
+      - name: Build iOS network prefix (GLib/libslirp, iOS device)
+        # Default prefix: .build/dependencies/ios-device-arm64/network
+        run: dependencies/build-ios-network.sh --platform ios
+
+      # ---- Kernels: Linux (arm64) + Android products from one tree ----
+      - name: Prepare pinned Linux 6.18 source (apply patch series)
+        run: kernel/mainline-6.18/scripts/prepare-source.sh
+
+      - name: Build Linux kernel (arm64)
+        run: |
+          kernel/mainline-6.18/build/build-kernel.sh \
+            --slice arm64 --product linux \
+            --build /Volumes/KernariumCS/build-linux
+
+      - name: Build Android kernel (arm64)
+        # Kernarium embeds both KRuntime_6_18_4K and
+        # KRuntime_Android_6_18_4K, so both kernel products are needed.
+        run: |
+          kernel/mainline-6.18/build/build-kernel.sh \
+            --slice arm64 --product android \
+            --build /Volumes/KernariumCS/build-android
+
+      - name: Publish kernel artifacts to the accepted locations
+        # Release IDs are read from the tracked accepted-*.env descriptors so
+        # the published bundle directory names match what CMake imports from
+        # .build/kernel/artifacts/<directory-name>.
+        run: |
+          set -eu
+          linux_id=$(sed -n "s/^UML_KERNEL_ARTIFACT_RELEASE_ID='\(.*\)'$/\1/p" \
+            kernel/mainline-6.18/artifacts/accepted-4k.env)
+          android_id=$(sed -n "s/^UML_KERNEL_ARTIFACT_RELEASE_ID='\(.*\)'$/\1/p" \
+            kernel/mainline-6.18/artifacts/accepted-android-4k.env)
+          echo "Linux release id:   $linux_id"
+          echo "Android release id: $android_id"
+          mkdir -p .build/kernel/artifacts
+          python3 kernel/mainline-6.18/build/publish-artifact.py \
+            --source /Volumes/KernariumCS/linux \
+            --build /Volumes/KernariumCS/build-linux \
+            --slice arm64 --product linux \
+            --output-root "$PWD/.build/kernel/artifacts" \
+            --release-id "$linux_id" \
+            --objcopy "$(command -v llvm-objcopy)"
+          python3 kernel/mainline-6.18/build/publish-artifact.py \
+            --source /Volumes/KernariumCS/linux \
+            --build /Volumes/KernariumCS/build-android \
+            --slice arm64 --product android \
+            --output-root "$PWD/.build/kernel/artifacts" \
+            --release-id "$android_id" \
+            --objcopy "$(command -v llvm-objcopy)"
+          ls -la .build/kernel/artifacts
+
+      # ---- Runtime frameworks ----
+      - name: Build Linux runtime (kernarium-ios-device preset)
+        run: |
+          cmake --preset kernarium-ios-device
+          cmake --build --preset kernarium-ios-device
+
+      - name: Build Android runtime (kernarium-ios-device-android preset)
+        run: |
+          cmake --preset kernarium-ios-device-android
+          cmake --build --preset kernarium-ios-device-android
+
+      - name: Package iOS XCFrameworks (device slices, full set)
+        # Default --runtimes all: Linux + Android runtimes and the graphics
+        # frameworks, into .build/kernarium-xcframeworks.
+        run: Kernarium/scripts/package-ios-frameworks.sh --sdk device
+
+      # ---- App archive, unsigned ----
+      - name: Archive Kernarium (unsigned)
+        # No Signing.local.xcconfig / DEVELOPMENT_TEAM on the runner, so
+        # signing is disabled outright; AltStore/SideStore re-signs with
+        # the user's Apple ID at install time. SwiftPM (libghostty-spm)
+        # resolves from the network during this step.
+        run: |
+          xcodebuild archive \
+            -project Kernarium/Kernarium.xcodeproj \
+            -scheme Kernarium \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$PWD/.build/Kernarium.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Package IPA
+        run: |
+          set -eu
+          app=$(find .build/Kernarium.xcarchive/Products/Applications \
+                  -maxdepth 1 -name '*.app' | head -1)
+          echo "App: $app"
+          ls -la "$app"
+          mkdir -p .build/ipa/Payload
+          cp -R "$app" .build/ipa/Payload/
+          cd .build/ipa
+          zip -qry ../Kernarium-unsigned.ipa Payload
+          cd ../..
+          ls -lh .build/Kernarium-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kernarium-unsigned-ipa
+          path: .build/Kernarium-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
