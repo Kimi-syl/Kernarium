@@ -3,6 +3,7 @@
 import Foundation
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct EmulatorSettingsView: View {
     @Environment(\.dismiss) private var dismiss
@@ -10,10 +11,14 @@ struct EmulatorSettingsView: View {
 
     @State private var configuration: EmulatorConfiguration
     @State private var backgroundMode: BackgroundMode
+    @State private var rootfsFilenames: [String]
+    @State private var showingImageImporter = false
+    @State private var conversionProgress: Double?
+    @State private var conversionStage = ""
+    @State private var conversionError: String?
 
     private let maximumVCPUCount: Int
     private let defaults: UserDefaults
-    private let rootfsFilenames: [String]
     private let documentsDirectory: URL
 
     /// The most guest RAM the memory limit leaves at the chosen vCPU count.
@@ -48,10 +53,10 @@ struct EmulatorSettingsView: View {
         let availableRootfsFilenames = RootfsImage.availableFilenames(
             in: documentsDirectory
         )
-        self.rootfsFilenames =
-            availableRootfsFilenames.contains(
+        _rootfsFilenames = State(
+            initialValue: availableRootfsFilenames.contains(
                 loaded.rootfsFilename
-            ) ? availableRootfsFilenames : [loaded.rootfsFilename] + availableRootfsFilenames
+            ) ? availableRootfsFilenames : [loaded.rootfsFilename] + availableRootfsFilenames)
         _configuration = State(initialValue: loaded)
         let background = BackgroundSettings(defaults: defaults)
         _backgroundMode = State(
@@ -194,8 +199,28 @@ struct EmulatorSettingsView: View {
                         .accessibilityIdentifier("androidBootModePicker")
                     }
 
+                    Button {
+                        showingImageImporter = true
+                    } label: {
+                        Label("Convert image…", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .disabled(conversionProgress != nil)
+                    .accessibilityIdentifier("convertImageButton")
+
+                    if let conversionProgress {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ProgressView(value: conversionProgress)
+                            Text(conversionStage)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        .accessibilityIdentifier("conversionProgress")
+                    }
+
                     Text(
-                        "EROFS images and .\(GuestBundle.pathExtension) " + "guest bundles are loaded from Documents."
+                        "EROFS, ext4 and squashfs images and .\(GuestBundle.pathExtension) "
+                            + "guest bundles are loaded from Documents. Convert "
+                            + "turns an ISO, qcow2 or raw disk image into one."
                     )
                 }
 
@@ -223,6 +248,31 @@ struct EmulatorSettingsView: View {
                     Text("Changes take effect the next time the app launches.")
                 }
             }
+            .fileImporter(
+                isPresented: $showingImageImporter,
+                allowedContentTypes: Self.convertibleTypes,
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    if let url = urls.first {
+                        convert(url)
+                    }
+                case .failure(let error):
+                    conversionError = error.localizedDescription
+                }
+            }
+            .alert(
+                "Conversion failed",
+                isPresented: Binding(
+                    get: { conversionError != nil },
+                    set: { if !$0 { conversionError = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(conversionError ?? "")
+            }
             .navigationTitle("Emulator settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -238,6 +288,49 @@ struct EmulatorSettingsView: View {
                     .accessibilityIdentifier("settingsSaveButton")
                 }
             }
+        }
+    }
+
+    /// Everything the converter accepts; unknown extensions fall back to
+    /// generic data so raw images with odd names can still be picked.
+    private static var convertibleTypes: [UTType] {
+        var types: [UTType] = [.data, .item, .diskImage]
+        for ext in ["iso", "qcow2", "qcow", "raw", "img", "ext4", "erofs", "squashfs"] {
+            if let type = UTType(filenameExtension: ext) {
+                types.append(type)
+            }
+        }
+        return types
+    }
+
+    private func convert(_ url: URL) {
+        conversionProgress = 0
+        conversionStage = "Reading image…"
+        let documents = documentsDirectory
+        Task {
+            do {
+                let filename = try await ImageConverter.convert(
+                    source: url, documents: documents
+                ) { fraction, stage in
+                    Task { @MainActor in
+                        conversionProgress = fraction
+                        conversionStage = stage
+                    }
+                }
+                var available = RootfsImage.availableFilenames(in: documents)
+                if !available.contains(filename) {
+                    available.append(filename)
+                    available.sort {
+                        $0.localizedStandardCompare($1) == .orderedAscending
+                    }
+                }
+                rootfsFilenames = available
+                configuration.rootfsFilename = filename
+            } catch {
+                conversionError = error.localizedDescription
+            }
+            conversionProgress = nil
+            conversionStage = ""
         }
     }
 
