@@ -48,11 +48,13 @@ jobs:
         run: |
           brew update
           brew install cmake ninja meson pkg-config autoconf automake \
-            gettext libtool gperf groff make llvm python@3.13
+            gettext libtool gperf groff make llvm lld python@3.13
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix python@3.13)/libexec/bin" >> "$GITHUB_PATH"
           cmake --version
           python3 --version
+          "$(brew --prefix lld)/bin/ld.lld" --version
 
       - name: Install Python modules for Mesa
         run: python3 -m pip install --break-system-packages mako packaging pyyaml
