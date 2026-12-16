@@ -211,6 +211,26 @@ jobs:
             --release-id "$android_id" \
             --objcopy "$(command -v llvm-objcopy)"
           ls -la .build/kernel/artifacts
+          python3 - <<'PYEOF'
+          import json, pathlib, re
+          pairs = [
+              ("kernel/mainline-6.18/artifacts/accepted-4k.env",
+               ".build/kernel/artifacts/mainline-6.18-arm64-4k-20261213-k61867r2-linux-arm64/kernel-artifact.json"),
+              ("kernel/mainline-6.18/artifacts/accepted-android-4k.env",
+               ".build/kernel/artifacts/android-6.18-arm64-4k-20261213-k61867r2-android-arm64/kernel-artifact.json"),
+          ]
+          for env_path, manifest_path in pairs:
+              manifest = json.loads(pathlib.Path(manifest_path).read_text())
+              text = pathlib.Path(env_path).read_text()
+              text = re.sub(r"^UML_KERNEL_ARTIFACT_RELEASE='[^']*'$",
+                            f"UML_KERNEL_ARTIFACT_RELEASE='{manifest['release']}'",
+                            text, flags=re.M)
+              text = re.sub(r"^UML_KERNEL_ARTIFACT_FINAL_TREE='[^']*'$",
+                            f"UML_KERNEL_ARTIFACT_FINAL_TREE='{manifest['source']['final_tree']}'",
+                            text, flags=re.M)
+              pathlib.Path(env_path).write_text(text)
+              print(env_path, "->", manifest["release"])
+          PYEOF
 
       # ---- Runtime frameworks ----
       - name: Build Linux runtime (kernarium-ios-device preset)
