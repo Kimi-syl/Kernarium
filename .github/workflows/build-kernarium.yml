@@ -73,8 +73,7 @@ jobs:
           hdiutil create -size 60g -fs "Case-sensitive APFS" \
             -volname KernariumCS "$RUNNER_TEMP/kernarium-cs.sparseimage"
           hdiutil attach "$RUNNER_TEMP/kernarium-cs.sparseimage"
-          mkdir -p /Volumes/KernariumCS/linux \
-                   /Volumes/KernariumCS/build-linux \
+          mkdir -p /Volumes/KernariumCS/build-linux \
                    /Volumes/KernariumCS/build-android
           printf 'UML_KERNEL_SOURCE_DIR=/Volumes/KernariumCS/linux\n' \
             > kernel/mainline-6.18/source-location.conf
