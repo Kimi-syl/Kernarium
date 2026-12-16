@@ -48,10 +48,13 @@ jobs:
         run: |
           brew update
           brew install cmake ninja meson pkg-config autoconf automake \
-            gettext libtool gperf groff make llvm lld python@3.13
+            gettext libtool gperf groff make llvm lld flex bison python@3.13
           echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix python@3.13)/libexec/bin" >> "$GITHUB_PATH"
+          for keg in gettext libtool flex bison; do
+            echo "$(brew --prefix $keg)/bin" >> "$GITHUB_PATH"
+          done
           cmake --version
           python3 --version
           "$(brew --prefix lld)/bin/ld.lld" --version
@@ -66,6 +69,38 @@ jobs:
 
       - name: Download Metal Toolchain (Apple GPU dependency build)
         run: xcodebuild -downloadComponent MetalToolchain || true
+
+      - name: Verify all build tools before the long build
+        run: |
+          set -eu
+          missing=0
+          for tool in cmake ninja meson pkg-config autoconf automake \
+              autopoint gettext msgfmt glibtoolize libtool gperf groff \
+              gmake make git rsync curl tar zip python3 clang clang++ \
+              ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump \
+              llvm-readelf llvm-strip flex bison bc perl openssl \
+              xcodebuild xcrun hdiutil; do
+            if command -v "$tool" >/dev/null 2>&1; then
+              printf 'ok      %s -> %s\n' "$tool" "$(command -v "$tool")"
+            else
+              printf 'MISSING %s\n' "$tool"; missing=1
+            fi
+          done
+          python3 -c 'import mako, packaging, yaml; print("python modules ok: mako packaging yaml")'
+          python3 -c 'import sys; assert sys.version_info >= (3, 11), sys.version; print("python", sys.version.split()[0])'
+          cmake --version | head -1
+          clang --version | head -1
+          ld.lld --version | head -1
+          printf '%s\n' \
+            '#define __counted_by(member) __attribute__((__counted_by__(member)))' \
+            'struct probe { int count; int values[] __counted_by(count); };' \
+            'int probe_fn(struct probe *p) { return __builtin_types_compatible_p(__typeof__(p->values), __typeof__(&(p->values)[0])); }' \
+            | clang -x c -Werror -c -o /dev/null - && echo "counted_by probe ok"
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun -f metal && xcrun -f metallib
+          df -h . | tail -1
+          [ "$missing" -eq 0 ] || { echo "Missing tools above; aborting before long build"; exit 1; }
+          echo "All build tools verified."
 
       - name: Create case-sensitive volume for kernel source
         # Kernel source must live on a case-sensitive filesystem
