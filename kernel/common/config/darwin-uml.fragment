@@ -15,6 +15,16 @@
 # product.
 
 # --- Boot, init, and image identity -----------------------------------------
+# Pin the kernel release to the accepted descriptors
+# (kernel/mainline-6.18/artifacts/accepted-*.env record
+# UML_KERNEL_ARTIFACT_RELEASE='6.18.67-gc7cdb70f3102'). With
+# LOCALVERSION_AUTO on, setlocalversion appends the replay checkout's HEAD
+# hash, which changes on every patch replay (committer identity and time
+# differ), so a rebuilt bundle never matches the accepted descriptor and
+# CMake refuses to import it. Update this suffix together with the
+# descriptors when a new kernel artifact is accepted.
+CONFIG_LOCALVERSION="-gc7cdb70f3102"
+# CONFIG_LOCALVERSION_AUTO is not set
 CONFIG_BINFMT_ELF=y
 CONFIG_BINFMT_MISC=y
 # Accept an external initramfs for recovery, image inspection, and read-only
