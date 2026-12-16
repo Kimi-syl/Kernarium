@@ -455,7 +455,7 @@ enum RootfsImage {
         guard !filename.isEmpty,
             (filename as NSString).lastPathComponent == filename,
             namesOnKernelCommandLine(filename),
-            pathExtension == "erofs" || pathExtension == "ext4" || pathExtension == GuestBundle.pathExtension
+            pathExtension == "erofs" || pathExtension == "ext4" || pathExtension == "squashfs" || pathExtension == GuestBundle.pathExtension
         else {
             return nil
         }
