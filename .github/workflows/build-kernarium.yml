@@ -19,7 +19,27 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  boot-base:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Buildroot prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cpio curl gzip make python3 tar unzip rsync bc file wget git libncurses-dev
+      - name: Build boot base (aarch64)
+        run: |
+          tools/rootfs/starter/build-all.sh --work "$RUNNER_TEMP/boot-base-work" --output "$RUNNER_TEMP/boot-base-out" --product boot-base-aarch64
+          ls -la "$RUNNER_TEMP/boot-base-out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uml-boot-base-aarch64
+          path: ${{ runner.temp }}/boot-base-out/uml-boot-base-aarch64.cpio.gz
+          if-no-files-found: error
+          retention-days: 30
   build:
+    needs: boot-base
     # Xcode 27 / iOS 26 SDK runner (deployment target is iOS 26.0).
     runs-on: xcode-27
     timeout-minutes: 360
@@ -32,6 +52,23 @@ jobs:
         with:
           fetch-depth: 1
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: uml-boot-base-aarch64
+          path: .build/rootfs/starter-20261205-boot-base-r1
+      - name: Sync boot base descriptor to built archive
+        run: |
+          python3 - <<'PYEOF'
+          import hashlib, pathlib, re
+          archive = pathlib.Path(".build/rootfs/starter-20261205-boot-base-r1/uml-boot-base-aarch64.cpio.gz")
+          data = archive.read_bytes()
+          env = pathlib.Path("tools/rootfs/boot-ramdisk/accepted-aarch64.env")
+          text = env.read_text()
+          text = re.sub(r"^UML_BOOT_BASE_SIZE=\d+$", f"UML_BOOT_BASE_SIZE={len(data)}", text, flags=re.M)
+          text = re.sub(r"^UML_BOOT_BASE_SHA256='[^']*'$", f"UML_BOOT_BASE_SHA256='{hashlib.sha256(data).hexdigest()}'", text, flags=re.M)
+          env.write_text(text)
+          print("boot base", len(data), hashlib.sha256(data).hexdigest())
+          PYEOF
       - name: Show toolchain
         run: |
           sw_vers
@@ -118,7 +155,8 @@ jobs:
 
       # ---- External dependencies (only prepare.sh touches the network) ----
       - name: Cache dependency sources
-        uses: actions/cache@v4
+        id: deps-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             external/sources
@@ -128,7 +166,7 @@ jobs:
 
       - name: Cache kernel artifacts and dependency prefixes
         id: build-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             .build/kernel/artifacts
@@ -162,6 +200,14 @@ jobs:
           retry dependencies/prepare.sh \
             --archive-manifest dependencies/kernel-host-tools/archives.tsv
 
+      - name: Save dependency sources cache
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            external/sources
+            .build/dependency-cache
+          key: ${{ steps.deps-cache.outputs.cache-primary-key }}
       - name: Build kernel host tools (pahole + static libelf for BTF)
         if: steps.build-cache.outputs.cache-hit != 'true'
         run: dependencies/build-kernel-host-tools.sh
@@ -178,6 +224,13 @@ jobs:
         run: dependencies/build-ios-network.sh --platform ios
 
       # ---- Kernels: Linux (arm64) + Android products from one tree ----
+      - name: Upload dependency prefixes
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-prefixes
+          path: .build/dependencies
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Prepare pinned Linux 6.18 source (apply patch series)
         if: steps.build-cache.outputs.cache-hit != 'true'
         run: kernel/mainline-6.18/scripts/prepare-source.sh
@@ -229,6 +282,21 @@ jobs:
           ls -la .build/kernel/artifacts
 
       # ---- Runtime frameworks ----
+      - name: Save kernel artifacts and dependency prefixes cache
+        if: steps.build-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            .build/kernel/artifacts
+            .build/dependencies
+          key: ${{ steps.build-cache.outputs.cache-primary-key }}
+      - name: Upload kernel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-artifacts
+          path: .build/kernel/artifacts
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Sync kernel descriptors to bundles
         run: |
           python3 - <<'PYEOF'
