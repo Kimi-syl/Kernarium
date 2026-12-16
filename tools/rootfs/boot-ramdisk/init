@@ -42,7 +42,7 @@ read_parameters() {
 		*) fail "unknown /boot.env parameter: ${line%%=*}" ;;
 		esac
 	done </boot.env
-	case "$root_type" in erofs | ext4) ;; *) fail "unsupported root type: $root_type" ;; esac
+	case "$root_type" in erofs | ext4 | squashfs) ;; *) fail "unsupported root type: $root_type" ;; esac
 	case "$upper" in tmpfs | ext4 | none) ;; *) fail "unsupported upper layer: $upper" ;; esac
 	case "$upper:$upper_device" in
 	ext4:/dev/* | tmpfs: | none:) ;;
