@@ -119,10 +119,18 @@ jobs:
       # ---- External dependencies (only prepare.sh touches the network) ----
       - name: Prepare dependency sources
         run: |
-          dependencies/prepare.sh --product apple-gpu-vulkan-experiment
-          dependencies/prepare.sh --product ios-network
-          dependencies/prepare.sh --product kernel-host-tools
-          dependencies/prepare.sh \
+          retry() {
+            for attempt in 1 2 3; do
+              "$@" && return 0
+              echo "attempt $attempt failed: $*"
+              sleep $(($attempt * 20))
+            done
+            return 1
+          }
+          retry dependencies/prepare.sh --product apple-gpu-vulkan-experiment
+          retry dependencies/prepare.sh --product ios-network
+          retry dependencies/prepare.sh --product kernel-host-tools
+          retry dependencies/prepare.sh \
             --archive-manifest dependencies/kernel-host-tools/archives.tsv
 
       - name: Build kernel host tools (pahole + static libelf for BTF)
