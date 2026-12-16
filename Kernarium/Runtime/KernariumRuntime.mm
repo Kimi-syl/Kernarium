@@ -1371,7 +1371,7 @@ bool usableFile(const char* path)
     return std::filesystem::is_regular_file(path, error) && !error;
 }
 
-bool ext4Rootfs(const char* path)
+std::string rootfsExtension(const char* path)
 {
     std::string extension = std::filesystem::path {path}.extension().string();
     std::transform(
@@ -1381,7 +1381,25 @@ bool ext4Rootfs(const char* path)
         [](unsigned char character) {
             return static_cast<char>(std::tolower(character));
         });
-    return extension == ".ext4";
+    return extension;
+}
+
+bool ext4Rootfs(const char* path)
+{
+    return rootfsExtension(path) == ".ext4";
+}
+
+/* The filesystem type the boot init mounts the image as, named by its
+ * extension: a converted live image is squashfs, a carved partition ext4,
+ * and everything else the EROFS the desktop images ship. */
+std::string rootfsType(const char* path)
+{
+    const std::string extension = rootfsExtension(path);
+    if (extension == ".ext4")
+        return "ext4";
+    if (extension == ".squashfs")
+        return "squashfs";
+    return "erofs";
 }
 
 bool immutableExt4Rootfs(const char* path)
@@ -1573,10 +1591,10 @@ std::string fbconFontArgument(uint32_t dotsPerInch)
  * overlay whose writable layer is a fresh ext4 filesystem on the overlay
  * disk, ubd1, and then the image's own init. Kernarium/README.md and
  * tools/rootfs/boot-ramdisk/README.md own the contract. */
-std::string bootParameters(bool ext4Image)
+std::string bootParameters(const std::string& rootType)
 {
     std::string parameters {"UML_BOOT_ROOT=/dev/ubda\nUML_BOOT_ROOT_TYPE="};
-    parameters.append(ext4Image ? "ext4" : "erofs");
+    parameters.append(rootType);
     parameters.append(
         "\nUML_BOOT_UPPER=ext4\n"
         "UML_BOOT_UPPER_DEVICE=/dev/ubdb\n"
@@ -1592,7 +1610,7 @@ class RunInitrd final {
 public:
     /* `payload` is a padded newc segment appended after the runtime's own,
      * whose files replace the runtime's. */
-    RunInitrd(bool ext4Image, std::span<const std::byte> payload)
+    RunInitrd(const std::string& rootType, std::span<const std::byte> payload)
     {
         const std::filesystem::path directory {
             NSTemporaryDirectory().fileSystemRepresentation};
@@ -1624,7 +1642,7 @@ public:
                     uml_boot_init_end - uml_boot_init_start)}),
             0755,
             0);
-        const std::string parameters = bootParameters(ext4Image);
+        const std::string parameters = bootParameters(rootType);
         archive.addFile(
             "/boot.env",
             std::as_bytes(std::span {parameters.data(), parameters.size()}),
@@ -1715,6 +1733,9 @@ struct GuestRequest final {
     std::string rootfsPath;
     std::string overlayPath;
     bool derivativeRootfs {};
+    /* The root image's filesystem type for /boot.env (erofs, ext4 or
+     * squashfs), from its extension. */
+    std::string rootfsType {"erofs"};
     /* The image boot's request, which replaces the rootfs, the overlay and the
      * run's initrd: the guest then has the image, the data disk and the seed
      * as its disks and boots the image's own init. */
@@ -2947,6 +2968,7 @@ int runtimeRun(
             request.rootfsPath = rootfs;
             request.overlayPath = overlayPath;
             request.derivativeRootfs = ext4Rootfs(rootfs);
+        request.rootfsType = rootfsType(rootfs);
         }
 #endif
         /* A stop asked for before this run is not carried into it, and the
@@ -3105,7 +3127,7 @@ int runtimeRun(
                             ? "graphical.target"
                             : automation->systemdUnit().c_str());
                 initrd.emplace(
-                    request.derivativeRootfs,
+                    request.rootfsType,
                     automation ? automation->payload()
                                : std::span<const std::byte> {});
                 request.automation = automation.get();
@@ -3117,7 +3139,7 @@ int runtimeRun(
 #else
             if (!request.image) {
                 initrd.emplace(
-                    request.derivativeRootfs, std::span<const std::byte> {});
+                    request.rootfsType, std::span<const std::byte> {});
                 request.systemdUnit = "graphical.target";
             }
 #endif
