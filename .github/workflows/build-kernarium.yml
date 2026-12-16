@@ -126,6 +126,15 @@ jobs:
           key: deps-${{ hashFiles('dependencies/manifest.tsv') }}
           restore-keys: deps-
 
+      - name: Cache kernel artifacts and dependency prefixes
+        id: build-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build/kernel/artifacts
+            .build/dependencies
+          key: build-${{ hashFiles('kernel/mainline-6.18/patches/**', 'kernel/mainline-6.18/config/**', 'dependencies/manifest.tsv') }}
+
       - name: Prepare dependency sources
         run: |
           retry() {
@@ -154,28 +163,34 @@ jobs:
             --archive-manifest dependencies/kernel-host-tools/archives.tsv
 
       - name: Build kernel host tools (pahole + static libelf for BTF)
+        if: steps.build-cache.outputs.cache-hit != 'true'
         run: dependencies/build-kernel-host-tools.sh
 
       - name: Build Apple GPU prefix (Mesa KosmicKrisp/Zink, iOS device)
+        if: steps.build-cache.outputs.cache-hit != 'true'
         # Default prefix: .build/dependencies/apple-gpu-vulkan-experiment/ios-device-arm64
         # which is exactly what the kernarium-ios-device preset consumes.
         run: dependencies/build-apple-gpu.sh --platform ios
 
       - name: Build iOS network prefix (GLib/libslirp, iOS device)
+        if: steps.build-cache.outputs.cache-hit != 'true'
         # Default prefix: .build/dependencies/ios-device-arm64/network
         run: dependencies/build-ios-network.sh --platform ios
 
       # ---- Kernels: Linux (arm64) + Android products from one tree ----
       - name: Prepare pinned Linux 6.18 source (apply patch series)
+        if: steps.build-cache.outputs.cache-hit != 'true'
         run: kernel/mainline-6.18/scripts/prepare-source.sh
 
       - name: Build Linux kernel (arm64)
+        if: steps.build-cache.outputs.cache-hit != 'true'
         run: |
           kernel/mainline-6.18/build/build-kernel.sh \
             --slice arm64 --product linux \
             --build /Volumes/KernariumCS/build-linux
 
       - name: Build Android kernel (arm64)
+        if: steps.build-cache.outputs.cache-hit != 'true'
         # Kernarium embeds both KRuntime_6_18_4K and
         # KRuntime_Android_6_18_4K, so both kernel products are needed.
         run: |
@@ -184,6 +199,7 @@ jobs:
             --build /Volumes/KernariumCS/build-android
 
       - name: Publish kernel artifacts to the accepted locations
+        if: steps.build-cache.outputs.cache-hit != 'true'
         # Release IDs are read from the tracked accepted-*.env descriptors so
         # the published bundle directory names match what CMake imports from
         # .build/kernel/artifacts/<directory-name>.
@@ -211,6 +227,10 @@ jobs:
             --release-id "$android_id" \
             --objcopy "$(command -v llvm-objcopy)"
           ls -la .build/kernel/artifacts
+
+      # ---- Runtime frameworks ----
+      - name: Sync kernel descriptors to bundles
+        run: |
           python3 - <<'PYEOF'
           import json, pathlib, re
           pairs = [
@@ -231,8 +251,6 @@ jobs:
               pathlib.Path(env_path).write_text(text)
               print(env_path, "->", manifest["release"])
           PYEOF
-
-      # ---- Runtime frameworks ----
       - name: Build Linux runtime (kernarium-ios-device preset)
         run: |
           cmake --preset kernarium-ios-device
