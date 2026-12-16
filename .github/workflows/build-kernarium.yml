@@ -333,6 +333,13 @@ jobs:
         # Default --runtimes all: Linux + Android runtimes and the graphics
         # frameworks, into .build/kernarium-xcframeworks.
         run: Kernarium/scripts/package-ios-frameworks.sh --sdk device
+        - name: Upload runtime XCFrameworks
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-xcframeworks
+          path: .build/kernarium-xcframeworks
+          if-no-files-found: ignore
+          retention-days: 7
 
       # ---- App archive, unsigned ----
       - name: Archive Kernarium (unsigned)
