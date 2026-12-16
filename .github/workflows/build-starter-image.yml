@@ -1,0 +1,77 @@
+name: Build Kernarium starter image
+
+on:
+  workflow_dispatch:
+    inputs:
+      product:
+        description: Which starter image(s) to build
+        type: choice
+        default: plasma
+        options:
+          - plasma
+          - both
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install producer prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            debootstrap e2fsprogs gdisk
+          # Preflight: fail here, not halfway through the image build.
+          for cmd in chroot cpio curl debootstrap e2fsck gzip make \
+              mkfs.ext4 python3 resize2fs sgdisk sha256sum sudo tar \
+              debugfs dd; do
+            command -v "$cmd" >/dev/null || { echo "missing: $cmd"; exit 1; }
+          done
+          [ "$(uname -m)" = aarch64 ] || { echo "not arm64"; exit 1; }
+          sudo -n true
+
+      - name: Build starter image(s)
+        run: |
+          products="--product debian-13-plasma-wayland"
+          if [ "${{ inputs.product }}" = both ]; then
+            products="$products --product alpine"
+          fi
+          tools/rootfs/starter/build-all.sh \
+            --work "$RUNNER_TEMP/starter-work" \
+            --output "$RUNNER_TEMP/starter-release" \
+            $products
+          ls -lh "$RUNNER_TEMP/starter-release"
+
+      - name: Extract app-bootable ext4 rootfs and fix fstab
+        run: |
+          mkdir -p "$RUNNER_TEMP/app-images"
+          printf '# Kernarium app boot: root is already mounted by the boot ramdisk.\n' \
+            > "$RUNNER_TEMP/fstab"
+          for img in "$RUNNER_TEMP"/starter-release/*.img; do
+            base=$(basename "$img" .img)
+            out="$RUNNER_TEMP/app-images/$base.ext4"
+            size=$(stat -c %s "$img")
+            part_bytes=$((size - 2048 * 512 - 33 * 512))
+            dd if="$img" of="$out" bs=512 skip=2048 \
+              count=$((part_bytes / 512)) conv=sparse status=none
+            debugfs -w -R 'rm /etc/fstab' "$out" 2>/dev/null
+            debugfs -w -R "write $RUNNER_TEMP/fstab /etc/fstab" "$out" 2>/dev/null
+            debugfs -w -R 'sif /etc/fstab mode 0100644' "$out" 2>/dev/null
+            debugfs -R 'cat /etc/fstab' "$out" 2>/dev/null
+            e2fsck -fn "$out"
+            (cd "$RUNNER_TEMP/app-images" && sha256sum "$base.ext4" > "$base.ext4.sha256")
+          done
+          ls -lh "$RUNNER_TEMP/app-images"
+
+      - name: Upload app image(s)
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernarium-starter-image
+          path: ${{ runner.temp }}/app-images/
+          if-no-files-found: error
+          retention-days: 14
