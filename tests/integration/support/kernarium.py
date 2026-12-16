@@ -60,9 +60,9 @@ class KernariumError(RuntimeError):
 def root_type(image_name: str) -> str:
     """The root filesystem type the runtime infers from an image's name."""
     suffix = pathlib.PurePosixPath(image_name).suffix.lower()
-    if suffix in (".erofs", ".ext4"):
+    if suffix in (".erofs", ".ext4", ".squashfs"):
         return suffix[1:]
-    raise KernariumError(f"not an .erofs or .ext4 image name: {image_name}")
+    raise KernariumError(f"not an .erofs, .ext4 or .squashfs image name: {image_name}")
 
 
 def boot_parameters(image_type: str, *, upper: str = "ext4", entry: str = "/sbin/init") -> str:
@@ -73,7 +73,7 @@ def boot_parameters(image_type: str, *, upper: str = "ext4", entry: str = "/sbin
     payload that brings its own replaces that file; ``upper="tmpfs"`` leaves
     the overlay disk to the workload.
     """
-    if image_type not in ("erofs", "ext4") or upper not in ("ext4", "tmpfs"):
+    if image_type not in ("erofs", "ext4", "squashfs") or upper not in ("ext4", "tmpfs"):
         raise KernariumError("unsupported root type or writable layer")
     lines = [
         "UML_BOOT_ROOT=/dev/ubda",
