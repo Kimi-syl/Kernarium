@@ -117,8 +117,18 @@ jobs:
           cat kernel/mainline-6.18/source-location.conf
 
       # ---- External dependencies (only prepare.sh touches the network) ----
+      - name: Cache dependency sources
+        uses: actions/cache@v4
+        with:
+          path: external/sources
+          key: deps-${{ hashFiles('dependencies/manifest.tsv') }}
+          restore-keys: deps-
+
       - name: Prepare dependency sources
         run: |
+          git config --global \
+            url."https://https.git.savannah.gnu.org/git/".insteadOf \
+            "https://git.savannah.gnu.org/git/"
           retry() {
             for attempt in 1 2 3; do
               "$@" && return 0
