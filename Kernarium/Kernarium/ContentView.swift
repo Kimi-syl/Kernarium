@@ -104,6 +104,13 @@ struct ContentView: View {
             )
             floatingButtons
         }
+        .overlay {
+            if launcher.bootMenuVisible, launcher.phase == .idle {
+                BootMenuView { filename in
+                    launcher.approveBoot(filename: filename)
+                }
+            }
+        }
         .ignoresSafeArea(.keyboard)
         .overlay {
             // Over the guest and its controls: the guest is not running.
@@ -710,8 +717,22 @@ enum GuestSpecialKey: RawRepresentable, CaseIterable, Identifiable {
     }
 }
 
+/// The writable disk under a plain image. One per image, beside it in
+/// Documents, and persistent: it is never deleted, a larger requested size
+/// grows it in place, and a smaller one keeps the existing size, since
+/// shrinking would destroy guest state.
 enum OverlayDisk {
-    static let filename = "kernarium-overlay.ext4"
+    static let legacyFilename = "kernarium-overlay.ext4"
+    static let suffix = ".overlay.ext4"
+
+    static func filename(forRootfs rootfsFilename: String) -> String {
+        let base = (rootfsFilename as NSString).deletingPathExtension
+        return base + suffix
+    }
+
+    static func isOverlayFilename(_ filename: String) -> Bool {
+        filename == legacyFilename || filename.hasSuffix(suffix)
+    }
 
     static func byteCount(forSizeGiB sizeGiB: Int) throws -> UInt64 {
         guard EmulatorConfiguration.overlaySizeRangeGiB.contains(sizeGiB) else {
@@ -720,26 +741,28 @@ enum OverlayDisk {
         return UInt64(sizeGiB) * 1024 * 1024 * 1024
     }
 
-    static func recreate(
+    static func ensure(
         sizeGiB: Int,
-        in directory: URL = FileManager.default.temporaryDirectory
+        rootfsFilename: String,
+        in directory: URL = RootfsImage.documentsDirectory
     ) throws -> URL {
         let manager = FileManager.default
-        let disk = directory.appendingPathComponent(filename)
+        let disk = directory.appendingPathComponent(
+            filename(forRootfs: rootfsFilename)
+        )
         let requestedByteCount = try byteCount(forSizeGiB: sizeGiB)
-        if manager.fileExists(atPath: disk.path) {
-            try manager.removeItem(at: disk)
+        if !manager.fileExists(atPath: disk.path) {
+            guard manager.createFile(atPath: disk.path, contents: nil) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
         }
-        guard manager.createFile(atPath: disk.path, contents: nil) else {
-            throw CocoaError(.fileWriteUnknown)
-        }
-        do {
+        let currentByteCount =
+            (try? manager.attributesOfItem(atPath: disk.path))?[.size]
+            .flatMap { ($0 as? NSNumber)?.uint64Value } ?? 0
+        if currentByteCount < requestedByteCount {
             let handle = try FileHandle(forWritingTo: disk)
             defer { try? handle.close() }
             try handle.truncate(atOffset: requestedByteCount)
-        } catch {
-            try? manager.removeItem(at: disk)
-            throw error
         }
         return disk
     }
@@ -905,7 +928,10 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         configuration: .load(), space: { GuestSpacePause.shared }
     )
 
-    private let configuration: EmulatorConfiguration
+    private(set) var configuration: EmulatorConfiguration
+    /// The boot menu covers the guest until a guest is chosen, unless the
+    /// remembered guest boots automatically or automation named one.
+    @Published private(set) var bootMenuVisible: Bool
     @Published private(set) var phase = GuestRunPhase.idle
     /// Whether the guest is between two boots.
     @Published private(set) var restarting = false
@@ -977,6 +1003,8 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         session: BackgroundSession? = nil
     ) {
         self.configuration = configuration
+        bootMenuVisible = !configuration.autoBootLast
+            && ProcessInfo.processInfo.environment[RootfsImage.environmentKey] == nil
         // An iPad's own Apple Pencil, and not the iPad app on a Mac or on a
         // Vision Pro (`GuestApplicationHost.hasStylusDevice`).
         stylus =
@@ -1016,11 +1044,21 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
 
     var guestName: String { runningGuestIsAndroid ? "Android" : "Linux" }
 
+    /// Chooses the guest to boot from the boot menu: it becomes the
+    /// remembered guest, and the next layout starts it.
+    func approveBoot(filename: String) {
+        guard RootfsImage.validatedFilename(filename) != nil else { return }
+        configuration.rootfsFilename = filename
+        configuration.save()
+        missingRootfs = nil
+        bootMenuVisible = false
+    }
+
     fileprivate func start(
         view: GuestMetalView,
         geometry: GuestDisplayGeometry
     ) {
-        guard phase == .idle else { return }
+        guard phase == .idle, !bootMenuVisible else { return }
         guard
             let rootfsFilename = RootfsImage.selectedFilename(
                 configuredFilename: configuration.rootfsFilename
@@ -1200,8 +1238,8 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         return run()
     }
 
-    /// A plain image boots read-only under a disposable overlay disk, which is
-    /// recreated every launch and holds no state worth keeping.
+    /// A plain image boots read-only under its persistent per-image overlay
+    /// disk in Documents, so guest state survives relaunch.
     private func prepareImageBoot(rootfs: URL) -> PreparedBoot? {
         if rootfs.pathExtension.lowercased() == "ext4" {
             do {
@@ -1215,8 +1253,10 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
             }
         }
         do {
-            let overlay = try OverlayDisk.recreate(
-                sizeGiB: configuration.overlaySizeGiB
+            let overlay = try OverlayDisk.ensure(
+                sizeGiB: configuration.overlaySizeGiB,
+                rootfsFilename: rootfs.lastPathComponent,
+                in: rootfs.deletingLastPathComponent()
             )
             return PreparedBoot(rootfs: rootfs, overlay: overlay)
         } catch {

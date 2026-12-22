@@ -127,6 +127,12 @@ struct EmulatorSettingsView: View {
                         .accessibilityIdentifier("guestMemoryLimitNote")
                     }
 
+                    Toggle(
+                        "Boot last guest automatically",
+                        isOn: $configuration.autoBootLast
+                    )
+                    .accessibilityIdentifier("autoBootLastToggle")
+
                     Stepper(
                         "Overlay FS: \(configuration.overlaySizeGiB) GiB",
                         value: $configuration.overlaySizeGiB,

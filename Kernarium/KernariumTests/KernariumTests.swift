@@ -695,17 +695,17 @@ struct KernariumTests {
 
     @Test
     @MainActor
-    func overlayDiskIsRecreatedAtRequestedSize() throws {
+    func overlayDiskPersistsAndOnlyGrows() throws {
         let manager = FileManager.default
         let directory = try makeScratchDirectory("overlay-disk")
         defer { try? manager.removeItem(at: directory) }
 
-        let first = try OverlayDisk.recreate(sizeGiB: 3, in: directory)
+        let first = try OverlayDisk.ensure(sizeGiB: 3, rootfsFilename: "alpine.ext4", in: directory)
         let writer = try FileHandle(forWritingTo: first)
         try writer.write(contentsOf: Data([0xa5]))
         try writer.close()
 
-        let second = try OverlayDisk.recreate(sizeGiB: 3, in: directory)
+        let second = try OverlayDisk.ensure(sizeGiB: 1, rootfsFilename: "alpine.ext4", in: directory)
         let attributes = try manager.attributesOfItem(atPath: second.path)
         let size = attributes[.size] as? NSNumber
         #expect(first == second)
@@ -714,7 +714,7 @@ struct KernariumTests {
         let reader = try FileHandle(forReadingFrom: second)
         let prefix = try reader.read(upToCount: 1)
         try reader.close()
-        #expect(prefix == Data([0]))
+        #expect(prefix == Data([0xa5]))
     }
 
     @Test

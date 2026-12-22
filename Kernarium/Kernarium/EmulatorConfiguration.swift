@@ -118,6 +118,8 @@ struct EmulatorConfiguration: Equatable {
     var retinaMode: Bool
     var autoResizeGuest: Bool
     var androidBootMode: AndroidBootMode
+    /// Boot the remembered guest at launch instead of showing the boot menu.
+    var autoBootLast = false
     var gpuBudgetApplicationMiB = defaultGPUBudgetApplicationMiB
     var gpuBudgetEngineMiB = defaultGPUBudgetEngineMiB
     var gpuBudgetHeadroomMiB = defaultGPUBudgetHeadroomMiB
@@ -235,6 +237,7 @@ struct EmulatorConfiguration: Equatable {
         let storedAutoResizeGuest = stored(
             Key.autoResizeGuest, defaultAutoResizeGuest
         )
+        let storedAutoBootLast = stored(Key.autoBootLast, false)
         let storedAndroidBootMode =
             AndroidBootMode(
                 rawValue: UInt32(
@@ -332,6 +335,7 @@ struct EmulatorConfiguration: Equatable {
             retinaMode: environmentRetinaMode ?? storedRetinaMode,
             autoResizeGuest: environmentAutoResizeGuest ?? storedAutoResizeGuest,
             androidBootMode: environmentAndroidBootMode ?? storedAndroidBootMode,
+            autoBootLast: storedAutoBootLast,
             gpuBudgetApplicationMiB: gpuBudgetApplicationMiB,
             gpuBudgetEngineMiB: gpuBudgetEngineMiB,
             gpuBudgetHeadroomMiB: gpuBudgetHeadroomMiB
@@ -356,6 +360,7 @@ struct EmulatorConfiguration: Equatable {
         defaults.set(retinaMode, forKey: Key.retinaMode)
         defaults.set(autoResizeGuest, forKey: Key.autoResizeGuest)
         defaults.set(androidBootMode.rawValue, forKey: Key.androidBootMode)
+        defaults.set(autoBootLast, forKey: Key.autoBootLast)
     }
 
     private static func normalizedGuestMemoryMiB(_ value: Int) -> Int {
@@ -404,6 +409,7 @@ struct EmulatorConfiguration: Equatable {
         static let retinaMode = "emulator.retinaMode"
         static let autoResizeGuest = "emulator.autoResizeGuest"
         static let androidBootMode = "emulator.androidBootMode"
+        static let autoBootLast = "emulator.autoBootLast"
     }
 }
 
@@ -503,6 +509,7 @@ enum RootfsImage {
         }
         let images: [String] = urls.compactMap { url -> String? in
             guard let filename = validatedFilename(url.lastPathComponent),
+                !OverlayDisk.isOverlayFilename(filename),
                 let values = try? url.resourceValues(
                     forKeys: Set(resourceKeys)
                 ),
