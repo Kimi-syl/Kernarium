@@ -451,6 +451,46 @@ enum GuestSelection {
 }
 
 enum RootfsImage {
+    /// An archive guest: a tar rootfs, or a `docker save` archive, unpacked
+    /// into its per-image overlay by guest-init on first boot. Recognised by
+    /// full (double) suffix, never by the last extension alone, so a bare
+    /// `.gz`/`.xz` file is not a guest.
+    enum ArchiveKind: Equatable {
+        case tarRootfs
+        case dockerArchive
+    }
+
+    /// Longest first, so `.docker.tar.gz` is not read as `.tar.gz`.
+    private static let archiveSuffixes: [(suffix: String, kind: ArchiveKind)] = [
+        (".docker.tar.gz", .dockerArchive),
+        (".docker.tar.xz", .dockerArchive),
+        (".docker.tar", .dockerArchive),
+        (".tar.gz", .tarRootfs),
+        (".tar.xz", .tarRootfs),
+        (".tar", .tarRootfs),
+    ]
+
+    static func archiveKind(forFilename filename: String) -> ArchiveKind? {
+        let lowered = filename.lowercased()
+        for (suffix, kind) in archiveSuffixes where lowered.hasSuffix(suffix) {
+            let stem = filename.dropLast(suffix.count)
+            return stem.isEmpty || stem == "." ? nil : kind
+        }
+        return nil
+    }
+
+    /// The filename with its full guest suffix removed: `fedora.tar.xz` and
+    /// `app.docker.tar.gz` lose every archive component, while a plain image
+    /// loses only its one extension, as before. Overlay naming uses this, so
+    /// an archive and its overlay share a stem.
+    static func guestBaseName(forFilename filename: String) -> String {
+        let lowered = filename.lowercased()
+        for (suffix, _) in archiveSuffixes where lowered.hasSuffix(suffix) {
+            return String(filename.dropLast(suffix.count))
+        }
+        return (filename as NSString).deletingPathExtension
+    }
+
     /// The accepted KDE desktop image (tools/rootfs/desktop/images.json),
     /// which carries its own session setup. It applies only while the
     /// settings store no name: a stored name, `rootfs.erofs` included, is kept.
@@ -481,6 +521,7 @@ enum RootfsImage {
             (filename as NSString).lastPathComponent == filename,
             namesOnKernelCommandLine(filename),
             pathExtension == "erofs" || pathExtension == "ext4" || pathExtension == "squashfs" || pathExtension == GuestBundle.pathExtension
+                || archiveKind(forFilename: filename) != nil
         else {
             return nil
         }

@@ -18,6 +18,7 @@ fail() {
 
 root=/dev/ubda
 root_type=erofs
+root_format=none
 upper=tmpfs
 upper_device=
 grow=0
@@ -35,6 +36,7 @@ read_parameters() {
 		case "${line%%=*}" in
 		UML_BOOT_ROOT) root=$value ;;
 		UML_BOOT_ROOT_TYPE) root_type=$value ;;
+		UML_BOOT_ROOT_FORMAT) root_format=$value ;;
 		UML_BOOT_UPPER) upper=$value ;;
 		UML_BOOT_UPPER_DEVICE) upper_device=$value ;;
 		UML_BOOT_GROW) grow=$value ;;
@@ -42,7 +44,21 @@ read_parameters() {
 		*) fail "unknown /boot.env parameter: ${line%%=*}" ;;
 		esac
 	done </boot.env
-	case "$root_type" in erofs | ext4 | squashfs) ;; *) fail "unsupported root type: $root_type" ;; esac
+	# tar is one rootfs archive on the root device; docker is a
+	# docker-save style archive of layer archives. Both are unpacked
+	# into the overlay upper layer on first boot (unpack_archive_rootfs);
+	# the format names the archive's own compression.
+	case "$root_type" in erofs | ext4 | squashfs | tar | docker) ;; *) fail "unsupported root type: $root_type" ;; esac
+	case "$root_format" in xz | gz | none) ;; *) fail "unsupported root format: $root_format" ;; esac
+	case "$root_type:$root_format" in
+	tar:* | docker:* | *:none) ;;
+	*) fail "UML_BOOT_ROOT_FORMAT needs a tar or docker root type" ;;
+	esac
+	case "$root_type:$upper" in
+	tar:none | docker:none)
+		fail "a $root_type root needs a writable upper layer to unpack into"
+		;;
+	esac
 	case "$upper" in tmpfs | ext4 | none) ;; *) fail "unsupported upper layer: $upper" ;; esac
 	case "$upper:$upper_device" in
 	ext4:/dev/* | tmpfs: | none:) ;;
@@ -177,7 +193,442 @@ mount_direct_root() {
 		fail "cannot mount $root"
 }
 
-# The image read-only beneath a writable layer that ends with the run. Both
+# A path inside an archive or a layer list: relative, and no component
+# climbs out of the directory it is unpacked into. The converter checks
+# this too; the guest repeats it because it is the one running rm -rf.
+safe_relative_path() {
+	case "$1" in
+	'' | /* | .. | ../* | */.. | */../*) return 1 ;;
+	*) return 0 ;;
+	esac
+}
+
+# In the unpacked tree an absolute symlink (sbin/init -> /usr/lib/...)
+# dangles against the ramdisk root, so existence means -e or -L.
+exists_in_tree() {
+	[ -e "$1" ] || [ -L "$1" ]
+}
+
+# Remove everything inside $1, keeping $1 itself and its mode and owner.
+clear_directory() {
+	local entry
+	[ -d "$1" ] && [ ! -L "$1" ] || return 1
+	for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+		exists_in_tree "$entry" || continue
+		rm -rf "$entry" || return 1
+	done
+}
+
+# Remove $1/$2, refusing to follow a symlinked parent directory out of
+# the tree. A missing target is already removed.
+safe_remove_path() {
+	local current=$1 rest=$2 component
+	safe_relative_path "$rest" || return 1
+	while case "$rest" in */*) true ;; *) false ;; esac; do
+		component=${rest%%/*}
+		rest=${rest#*/}
+		[ -n "$component" ] || continue
+		current=$current/$component
+		[ ! -L "$current" ] || return 1
+	done
+	exists_in_tree "$1/$2" || return 0
+	rm -rf "$1/$2"
+}
+
+# Extract archive $1 (format $2) into directory $3, or list it. BusyBox
+# tar running as root keeps owners, modes including setuid, hardlinks
+# and symlinks; -p keeps modes the umask would otherwise strip. The
+# decompressors are tar's own seamless gz/xz, so a truncated or corrupt
+# archive fails here rather than in a pipeline nobody checks.
+tar_extract() {
+	case "$2" in
+	xz) tar -x -p -J -C "$3" -f "$1" ;;
+	gz) tar -x -p -z -C "$3" -f "$1" ;;
+	*) tar -x -p -C "$3" -f "$1" ;;
+	esac
+}
+
+tar_list() {
+	case "$2" in
+	xz) tar -t -J -f "$1" ;;
+	gz) tar -t -z -f "$1" ;;
+	*) tar -t -f "$1" ;;
+	esac
+}
+
+# Docker layer whiteouts, from the layer's own listing $2, against the
+# tree $1 built by the layers before it. Before extraction: .wh.<name>
+# deletes <name>, and .wh..wh..opq in a directory deletes everything
+# the lower layers put there (this layer's files in it, extracted
+# next, survive). After extraction the whiteout files themselves go.
+apply_whiteouts() {
+	local tree=$1 list=$2 mode=$3 entry path base dir name target
+	while IFS= read -r entry || [ -n "$entry" ]; do
+		path=$entry
+		while case "$path" in ./*) true ;; *) false ;; esac; do
+			path=${path#./}
+		done
+		path=${path%/}
+		case "$path" in '' | .) continue ;; esac
+		base=${path##*/}
+		case "$path" in
+		*/*) dir=${path%/*} ;;
+		*) dir=. ;;
+		esac
+		case "$base" in
+		.wh..wh..opq)
+			if [ "$mode" = before ]; then
+				if [ "$dir" = . ]; then
+					target=$tree
+				else
+					safe_relative_path "$dir" || return 1
+					target=$tree/$dir
+				fi
+				if [ -d "$target" ] && [ ! -L "$target" ]; then
+					clear_directory "$target" || return 1
+				fi
+			else
+				safe_remove_path "$tree" "$path" || return 1
+			fi
+			;;
+		.wh..wh.*)
+			# Overlay-internal markers, never part of a rootfs.
+			if [ "$mode" = after ]; then
+				safe_remove_path "$tree" "$path" || return 1
+			fi
+			;;
+		.wh.*)
+			name=${base#.wh.}
+			[ -n "$name" ] || continue
+			if [ "$mode" = before ]; then
+				if [ "$dir" = . ]; then
+					target=$name
+				else
+					target=$dir/$name
+				fi
+				safe_remove_path "$tree" "$target" || return 1
+			else
+				safe_remove_path "$tree" "$path" || return 1
+			fi
+			;;
+		esac
+	done <"$list"
+}
+
+# The layer paths of the first image in a docker-save manifest.json
+# ($1), one per line into $2. Shell string surgery, not a JSON parser:
+# it takes the first "Layers" array and the quoted strings in it,
+# which is all a manifest the converter accepted can contain there.
+# Anything richer arrives as kernarium/layers.list instead.
+parse_manifest_layers() {
+	local content rest item
+	content=$(cat "$1") || return 1
+	case "$content" in *'"Layers"'*) ;; *) return 1 ;; esac
+	rest=${content#*'"Layers"'}
+	case "$rest" in *'['*) ;; *) return 1 ;; esac
+	rest=${rest#*'['}
+	rest=${rest%%']'*}
+	: >"$2" || return 1
+	while case "$rest" in *'"'*) true ;; *) false ;; esac; do
+		rest=${rest#*'"'}
+		case "$rest" in *'"'*) ;; *) return 1 ;; esac
+		item=${rest%%'"'*}
+		rest=${rest#*'"'}
+		[ -n "$item" ] || return 1
+		printf '%s\n' "$item" >>"$2" || return 1
+	done
+	[ -s "$2" ]
+}
+
+# A docker archive: unpack the outer archive beside the upper layer,
+# then apply each layer archive in order. The converter embeds
+# kernarium/layers.list (one "path [xz|gz|none]" per line, manifest
+# order, paths relative to the archive root, no spaces); a plain
+# docker-save archive without it falls back to manifest.json, whose
+# layers are uncompressed <id>/layer.tar paths.
+unpack_docker_rootfs() {
+	local scratch=/state/.uml-unpack-scratch list_file line layer format
+	local layer_file
+	rm -rf "$scratch" || fail "cannot clear the unpack scratch"
+	mkdir -p "$scratch/outer" || fail "cannot create the unpack scratch"
+	tar_extract "$root" "$root_format" "$scratch/outer" ||
+		fail "cannot unpack the docker archive on $root"
+	if [ -f "$scratch/outer/kernarium/layers.list" ] &&
+		[ ! -L "$scratch/outer/kernarium/layers.list" ]; then
+		list_file=$scratch/outer/kernarium/layers.list
+	elif [ -f "$scratch/outer/manifest.json" ] &&
+		[ ! -L "$scratch/outer/manifest.json" ]; then
+		parse_manifest_layers "$scratch/outer/manifest.json" \
+			"$scratch/layers.list" ||
+			fail "cannot read the layer list in manifest.json"
+		list_file=$scratch/layers.list
+	else
+		fail "docker archive has neither kernarium/layers.list nor manifest.json"
+	fi
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in '' | '#'*) continue ;; esac
+		case "$line" in
+		*' '*)
+			layer=${line%% *}
+			format=${line#* }
+			;;
+		*)
+			layer=$line
+			format=
+			;;
+		esac
+		if [ -z "$format" ]; then
+			case "$layer" in
+			*.tar.xz | *.txz) format=xz ;;
+			*.tar.gz | *.tgz) format=gz ;;
+			*) format=none ;;
+			esac
+		fi
+		case "$format" in
+		xz | gz | none) ;;
+		*) fail "unsupported layer format: $format" ;;
+		esac
+		safe_relative_path "$layer" ||
+			fail "layer path escapes the archive: $layer"
+		layer_file=$scratch/outer/$layer
+		[ -f "$layer_file" ] && [ ! -L "$layer_file" ] ||
+			fail "layer is missing from the archive: $layer"
+		echo "UML_BOOT_DOCKER_LAYER:$layer"
+		tar_list "$layer_file" "$format" >"$scratch/layer.list" ||
+			fail "cannot list layer $layer"
+		apply_whiteouts /state/upper "$scratch/layer.list" before ||
+			fail "cannot apply whiteouts of layer $layer"
+		tar_extract "$layer_file" "$format" /state/upper </dev/null ||
+			fail "cannot unpack layer $layer"
+		apply_whiteouts /state/upper "$scratch/layer.list" after ||
+			fail "cannot clear whiteouts of layer $layer"
+	done <"$list_file"
+	rm -rf "$scratch" || fail "cannot clear the unpack scratch"
+}
+
+file_has_line() {
+	local line
+	[ -f "$1" ] && [ ! -L "$1" ] || return 1
+	while IFS= read -r line || [ -n "$line" ]; do
+		[ "$line" = "$2" ] && return 0
+	done <"$1"
+	return 1
+}
+
+file_has_prefix() {
+	local line
+	[ -f "$1" ] && [ ! -L "$1" ] || return 1
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in "$2"*) return 0 ;; esac
+	done <"$1"
+	return 1
+}
+
+# Container images ship no serial console login, a locked root, a
+# cloned machine identity and sometimes an fstab and resolver for a
+# network that is not here. Fix that once, at first unpack, guarded by
+# what the image actually has; a fixup that cannot apply warns and
+# lets the boot continue rather than re-unpacking forever. $1 is the
+# unpacked tree. The console this enables is root autologin, matching
+# the starter images: the guest is the owner's own machine.
+fixup_container_rootfs() {
+	local r=$1 unit_dir agetty getty line rest field seen candidate
+	# systemd: enable serial-getty on ttyS0 with root autologin.
+	unit_dir=
+	for candidate in usr/lib/systemd/system lib/systemd/system; do
+		if exists_in_tree "$r/$candidate/serial-getty@.service"; then
+			unit_dir=$candidate
+			break
+		fi
+	done
+	agetty=
+	for candidate in sbin/agetty usr/sbin/agetty usr/bin/agetty bin/agetty; do
+		if exists_in_tree "$r/$candidate"; then
+			agetty=/$candidate
+			break
+		fi
+	done
+	if [ -n "$unit_dir" ]; then
+		if mkdir -p "$r/etc/systemd/system/getty.target.wants"; then
+			ln -sf "/$unit_dir/serial-getty@.service" \
+				"$r/etc/systemd/system/getty.target.wants/serial-getty@ttyS0.service" ||
+				echo "UML_BOOT_FIXUP_WARN:serial-getty-link"
+		else
+			echo "UML_BOOT_FIXUP_WARN:serial-getty-wants"
+		fi
+		if [ -n "$agetty" ] &&
+			mkdir -p "$r/etc/systemd/system/serial-getty@ttyS0.service.d"; then
+			printf '[Service]\nExecStart=\nExecStart=-%s --autologin root -L %%I 115200 vt100\n' \
+				"$agetty" \
+				>"$r/etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf" ||
+				echo "UML_BOOT_FIXUP_WARN:serial-getty-autologin"
+		fi
+	fi
+	# OpenRC and friends: an inittab respawn line for ttyS0.
+	if [ -f "$r/etc/inittab" ] && [ ! -L "$r/etc/inittab" ] &&
+		! file_has_prefix "$r/etc/inittab" 'ttyS0:'; then
+		getty=
+		for candidate in sbin/getty usr/sbin/getty; do
+			if exists_in_tree "$r/$candidate"; then
+				getty=/$candidate
+				break
+			fi
+		done
+		if [ -n "$getty" ] && exists_in_tree "$r/bin/sh"; then
+			printf 'ttyS0::respawn:%s -L -n -l /bin/sh ttyS0 115200 vt100\n' \
+				"$getty" >>"$r/etc/inittab" ||
+				echo "UML_BOOT_FIXUP_WARN:inittab-getty"
+		elif [ -n "$agetty" ]; then
+			printf 'ttyS0::respawn:%s --autologin root -L ttyS0 115200 vt100\n' \
+				"$agetty" >>"$r/etc/inittab" ||
+				echo "UML_BOOT_FIXUP_WARN:inittab-agetty"
+		elif [ -n "$getty" ]; then
+			printf 'ttyS0::respawn:%s -L ttyS0 115200 vt100\n' \
+				"$getty" >>"$r/etc/inittab" ||
+				echo "UML_BOOT_FIXUP_WARN:inittab-getty"
+		fi
+	fi
+	# Root may log in on the serial console, with no password if the
+	# image locked the account. A real password hash is left alone.
+	if [ -f "$r/etc/securetty" ] && [ ! -L "$r/etc/securetty" ] &&
+		! file_has_line "$r/etc/securetty" ttyS0; then
+		printf 'ttyS0\n' >>"$r/etc/securetty" ||
+			echo "UML_BOOT_FIXUP_WARN:securetty"
+	fi
+	if [ -f "$r/etc/shadow" ] && [ ! -L "$r/etc/shadow" ]; then
+		while IFS= read -r line || [ -n "$line" ]; do
+			case "$line" in
+			root:*:*)
+				rest=${line#root:}
+				field=${rest%%:*}
+				case "$field" in
+				'!'* | '*'* | x) line="root::${rest#*:}" ;;
+				esac
+				;;
+			esac
+			printf '%s\n' "$line"
+		done <"$r/etc/shadow" >"$r/etc/shadow.uml-fixup" &&
+			cat "$r/etc/shadow.uml-fixup" >"$r/etc/shadow" ||
+			echo "UML_BOOT_FIXUP_WARN:shadow"
+		rm -f "$r/etc/shadow.uml-fixup"
+	fi
+	# A fresh machine identity per guest, not the image builder's.
+	for candidate in etc/machine-id var/lib/dbus/machine-id; do
+		if [ -f "$r/$candidate" ] && [ ! -L "$r/$candidate" ]; then
+			: >"$r/$candidate" ||
+				echo "UML_BOOT_FIXUP_WARN:machine-id"
+		fi
+	done
+	# SELinux labels do not survive BusyBox tar; disabled boots,
+	# enforcing without labels does not.
+	if [ -f "$r/etc/selinux/config" ] && [ ! -L "$r/etc/selinux/config" ]; then
+		seen=0
+		while IFS= read -r line || [ -n "$line" ]; do
+			case "$line" in
+			SELINUX=*)
+				line=SELINUX=disabled
+				seen=1
+				;;
+			esac
+			printf '%s\n' "$line"
+		done <"$r/etc/selinux/config" >"$r/etc/selinux/config.uml-fixup"
+		[ "$seen" = 1 ] ||
+			printf 'SELINUX=disabled\n' >>"$r/etc/selinux/config.uml-fixup"
+		cat "$r/etc/selinux/config.uml-fixup" >"$r/etc/selinux/config" ||
+			echo "UML_BOOT_FIXUP_WARN:selinux"
+		rm -f "$r/etc/selinux/config.uml-fixup"
+	fi
+	# fstab entries name devices this machine does not have; the
+	# overlay is already mounted by the time the guest init reads it.
+	if [ -f "$r/etc/fstab" ] && [ ! -L "$r/etc/fstab" ]; then
+		while IFS= read -r line || [ -n "$line" ]; do
+			case "$line" in
+			'' | '#'*) ;;
+			*) line="#$line" ;;
+			esac
+			printf '%s\n' "$line"
+		done <"$r/etc/fstab" >"$r/etc/fstab.uml-fixup" &&
+			cat "$r/etc/fstab.uml-fixup" >"$r/etc/fstab" ||
+			echo "UML_BOOT_FIXUP_WARN:fstab"
+		rm -f "$r/etc/fstab.uml-fixup"
+	fi
+	# A resolver the image ships is kept. A missing, empty or symlinked
+	# one (a stub resolver's runtime file, which nothing here runs)
+	# gets a public fallback the guest's network setup may overwrite.
+	if [ -L "$r/etc/resolv.conf" ] || [ ! -s "$r/etc/resolv.conf" ]; then
+		rm -f "$r/etc/resolv.conf"
+		if mkdir -p "$r/etc"; then
+			printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' \
+				>"$r/etc/resolv.conf" ||
+				echo "UML_BOOT_FIXUP_WARN:resolv.conf"
+		fi
+	fi
+	if [ -L "$r/etc/hosts" ] || [ ! -s "$r/etc/hosts" ]; then
+		rm -f "$r/etc/hosts"
+		if mkdir -p "$r/etc"; then
+			printf '127.0.0.1 localhost\n::1 localhost ip6-localhost\n' \
+				>"$r/etc/hosts" ||
+				echo "UML_BOOT_FIXUP_WARN:hosts"
+		fi
+	fi
+}
+
+# First boot of a tar or docker root: unpack the archive on the root
+# device into the overlay upper layer, fix the container rootfs up,
+# and only then write the marker, beside the upper layer where the
+# guest root does not carry it. No marker, or a marker for a different
+# archive (type, format, device size), means the upper layer is
+# cleared and unpacked again: an interrupted first boot recovers by
+# redoing the unpack, never by booting half a tree. That makes the
+# upper layer this archive's own; pointing a different archive at a
+# disk that holds a guest's state replaces that state.
+unpack_archive_rootfs() {
+	local marker=/state/.uml-tar-rootfs
+	local in_progress=/state/.uml-tar-unpacking
+	local sectors=unknown identity existing=
+	if [ -r "/sys/class/block/${root##*/}/size" ]; then
+		read -r sectors <"/sys/class/block/${root##*/}/size" ||
+			sectors=unknown
+	fi
+	identity=$root_type:$root_format:$sectors
+	if [ -f "$marker" ]; then
+		read -r existing <"$marker" || existing=
+	fi
+	if [ "$existing" = "$identity" ] &&
+		{ exists_in_tree /state/upper/sbin/init ||
+			exists_in_tree /state/upper/bin/sh; }; then
+		rm -f "$in_progress"
+		echo "UML_BOOT_TAR_CACHED:$identity"
+		return 0
+	fi
+	echo "UML_BOOT_TAR_UNPACK:$identity"
+	printf '%s\n' "$identity" >"$in_progress" ||
+		fail "cannot record the unpack in progress"
+	sync
+	clear_directory /state/upper ||
+		fail "cannot clear the upper layer for unpacking"
+	clear_directory /state/work ||
+		fail "cannot clear the overlay work directory"
+	case "$root_type" in
+	tar)
+		tar_extract "$root" "$root_format" /state/upper ||
+			fail "cannot unpack the tar rootfs on $root"
+		;;
+	docker) unpack_docker_rootfs ;;
+	esac
+	exists_in_tree /state/upper/sbin/init ||
+		exists_in_tree /state/upper/bin/sh ||
+		fail "the unpacked rootfs has neither /sbin/init nor /bin/sh"
+	fixup_container_rootfs /state/upper
+	printf '%s\n' "$identity" >"$marker" ||
+		fail "cannot write the unpacked marker"
+	rm -f "$in_progress"
+	sync
+	echo "UML_BOOT_TAR_DONE:$identity"
+}
+
+# The image read-only beneath a writable layer. On ext4 the layer is
+# persistent across runs; on tmpfs it ends with the run. Both
 # layers stay visible in the new root, at /.uml-lower and /.uml-state, so a
 # guest can check what it runs on and keep bulky state beside the overlay.
 # The layer is a tmpfs, or an ext4 filesystem formatted afresh on a block
@@ -185,30 +636,59 @@ mount_direct_root() {
 # overlayfs backing, so on ext4 their state directories are bound from the
 # same filesystem beside the overlay rather than kept in its upper layer.
 mount_overlay_root() {
+	local upper_options=noatime,nosuid,nodev
+	local tmpfs_options=mode=0755
 	mkdir -p /lower /state || fail "cannot create the overlay mount points"
-	mount -t "$root_type" -o ro "$root" /lower || fail "cannot mount $root"
+	case "$root_type" in
+	tar | docker)
+		# No lower filesystem: the archive is unpacked into the
+		# upper layer, which then holds the whole rootfs, setuid
+		# binaries included, so it mounts suid and dev. An empty
+		# tmpfs lower keeps the overlay shape every guest boots.
+		upper_options=noatime
+		tmpfs_options=mode=0755,exec,suid,dev
+		mount -t tmpfs -o mode=0755 tmpfs /lower ||
+			fail "cannot mount the empty lower layer"
+		;;
+	*)
+		mount -t "$root_type" -o ro "$root" /lower ||
+			fail "cannot mount $root"
+		;;
+	esac
 	case "$upper" in
 	tmpfs)
-		mount -t tmpfs -o mode=0755 tmpfs /state ||
+		mount -t tmpfs -o "$tmpfs_options" tmpfs /state ||
 			fail "cannot mount the writable layer"
 		;;
 	ext4)
 		wait_for_device "$upper_device"
-		mkfs.ext4 -F -q -m 0 \
-			-E nodiscard,lazy_itable_init=1,lazy_journal_init=1 \
-			"$upper_device" || fail "cannot format $upper_device"
-		mount -t ext4 -o noatime,nosuid,nodev "$upper_device" /state ||
-			fail "cannot mount $upper_device"
+		# The overlay disk is persistent: mount the filesystem already
+		# there, and format only a blank disk (first boot, or a disk
+		# whose filesystem is gone). Formatting unconditionally would
+		# wipe guest state on every boot.
+		if ! mount -t ext4 -o "$upper_options" "$upper_device" /state 2>/dev/null; then
+			mkfs.ext4 -F -q -m 0 \
+				-E nodiscard,lazy_itable_init=1,lazy_journal_init=1 \
+				"$upper_device" || fail "cannot format $upper_device"
+			mount -t ext4 -o "$upper_options" "$upper_device" /state ||
+				fail "cannot mount $upper_device"
+		fi
+		# The host may have grown the disk file since the filesystem
+		# was made; grow the filesystem to fill it (online resize).
+		resize2fs "$upper_device" >/dev/null 2>&1 || true
 		;;
 	esac
 	mkdir -p /state/upper /state/work ||
 		fail "cannot create the writable layer"
+	case "$root_type" in
+	tar | docker) unpack_archive_rootfs ;;
+	esac
 	mount -t overlay \
 		-o lowerdir=/lower,upperdir=/state/upper,workdir=/state/work \
 		overlay /newroot || fail "cannot mount the overlay"
 	[ "$upper" = ext4 ] || return 0
 	for name in docker containerd; do
-		mkdir -m 0711 "/state/$name" &&
+		mkdir -p -m 0711 "/state/$name" &&
 			mkdir -p "/newroot/var/lib/$name" &&
 			mount -o bind "/state/$name" "/newroot/var/lib/$name" ||
 			fail "cannot bind the $name state"
@@ -263,5 +743,14 @@ for filesystem in dev proc sys; do
 	mount -o move "/$filesystem" "/newroot/$filesystem" ||
 		fail "cannot move /$filesystem into the new root"
 done
+# Console auto-resize agent, when the payload carried one. Started here,
+# before switch_root, so every image gets it without its own init having
+# to know; it listens on vsock and applies TIOCSWINSZ to the console tty.
+# Absence is fine: the host's resize forwarding just stays unanswered.
+if [ -x /bin/kernarium-resize-agent ]; then
+	/bin/kernarium-resize-agent </dev/null >/dev/null 2>&1 &
+elif [ -x /newroot/usr/local/libexec/kernarium-resize-agent ]; then
+	/newroot/usr/local/libexec/kernarium-resize-agent </dev/null >/dev/null 2>&1 &
+fi
 echo "UML_BOOT_SWITCH_ROOT:$entry"
 exec switch_root /newroot "$entry"

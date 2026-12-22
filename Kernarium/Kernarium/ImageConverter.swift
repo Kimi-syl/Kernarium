@@ -8,14 +8,24 @@ import Foundation
 /// qcow2 and raw disk images are unpacked by carving out the Linux root
 /// filesystem they carry — an ext2/3/4 partition becomes `.ext4`, a live
 /// ISO's squashfs becomes `.squashfs` — and `.erofs`/`.ext4`/`.squashfs`
-/// inputs are validated and copied. Everything streams in chunks; images
-/// are gigabytes and are never loaded whole.
+/// inputs are validated and copied. Tar rootfs archives (`.tar`,
+/// `.tar.gz`, `.tar.xz`) and `docker save` archives are validated by
+/// `TarRootfs` and copied verbatim as `.tar[.gz|.xz]` /
+/// `.docker.tar[.gz|.xz]` guests for the guest `/init` to unpack (the
+/// sandbox cannot preserve owners/modes); xz/gzip-wrapped disk images
+/// (`.raw.xz`, `.iso.gz`, …) are decompressed to a temp file and then
+/// converted as the image inside. Everything streams in chunks; images
+/// are gigabytes and are never loaded whole, and every conversion
+/// checks free space for its peak (temp + output) before writing.
 enum ImageConverter {
     enum ConversionError: LocalizedError {
         case unreadable(String)
         case unsupported(String)
         case noRootFilesystem(String)
         case corrupt(String)
+        /// Peak additional bytes the conversion needs vs. what the
+        /// volume reports available for important usage.
+        case insufficientSpace(needed: UInt64, available: UInt64)
 
         var errorDescription: String? {
             switch self {
@@ -27,6 +37,11 @@ enum ImageConverter {
                 "No Linux root filesystem found: \(detail)"
             case .corrupt(let detail):
                 "The image appears damaged: \(detail)"
+            case .insufficientSpace(let needed, let available):
+                "Not enough free space to convert: this needs about "
+                    + "\(ImageConverter.formatGB(needed)) free, but only "
+                    + "\(ImageConverter.formatGB(available)) is "
+                    + "available. Free up space and try again."
             }
         }
     }
@@ -52,22 +67,57 @@ enum ImageConverter {
 
     // MARK: - Dispatch
 
+    /// `baseOverride`/`depth` are for re-dispatching on a decompressed
+    /// temp file: the guest keeps the picked file's name, and wrapping
+    /// is capped so a doubly-wrapped image cannot recurse forever.
     private static func convertSync(
         source: URL,
         documents: URL,
-        progress: @escaping @Sendable (Double, String) -> Void
+        progress: @escaping @Sendable (Double, String) -> Void,
+        baseOverride: String? = nil,
+        depth: Int = 0
     ) throws -> String {
         let reader = try Reader(url: source)
-        let base = sanitizedBaseName(source.deletingPathExtension().lastPathComponent)
+        let base = baseOverride ?? baseName(for: source)
         progress(0.02, "Reading image…")
 
         if reader.hasMagic([0x51, 0x46, 0x49, 0xFB], at: 0) {  // QFI\xfb
+            // Peak: the unpacked raw temp (worst case its full virtual
+            // size; sparse holes may use less) plus the carved output,
+            // which cannot exceed the virtual size.
+            if let header = reader.read(at: 0, count: 32) {
+                let virtualSize = header.uint64BE(at: 24)
+                try ensureFreeSpace(
+                    needed: saturatingDouble(virtualSize), in: documents)
+            }
             let raw = try unpackQcow2(reader: reader, documents: documents,
                                       progress: progress)
             defer { try? FileManager.default.removeItem(at: raw) }
             return try carveDiskImage(
                 reader: try Reader(url: raw), base: base,
                 documents: documents, progress: progress)
+        }
+        // Tar family before ISO/carve: a tar's first header is not a
+        // partition table, and a wrapped disk image must be unwrapped
+        // before any magic check on its contents can work.
+        if let format = TarRootfs.detect(source: source) {
+            let inner = try mapTarError {
+                try TarRootfs.firstDecompressedBytes(
+                    source: source, format: format, count: 64 << 10)
+            }
+            if TarRootfs.isTarHeader(inner) {
+                return try convertTar(
+                    source: source, reader: reader, format: format,
+                    base: base, documents: documents, progress: progress)
+            }
+            guard format != .plain, depth < 2 else {
+                throw ConversionError.unsupported(
+                    "nested compressed images. Decompress the file "
+                        + "once and pick the result.")
+            }
+            return try convertWrappedDisk(
+                source: source, reader: reader, format: format, base: base,
+                documents: documents, progress: progress, depth: depth)
         }
         if reader.hasMagic([0xE2, 0xE1, 0xF5, 0xE0], at: 1024) {  // EROFS
             return try copyWhole(
@@ -98,7 +148,204 @@ enum ImageConverter {
         }
         throw ConversionError.unsupported(
             "unrecognized format. Pick an ISO, qcow2, raw disk image, "
-                + "or an .erofs/.ext4/.squashfs rootfs.")
+                + "an .erofs/.ext4/.squashfs rootfs, a tar rootfs "
+                + "(.tar/.tar.gz/.tar.xz), a docker save archive, or an "
+                + "xz/gzip-wrapped disk image.")
+    }
+
+    // MARK: - Tar rootfs / docker archives
+
+    /// Validates a tar rootfs or docker save archive, then copies it
+    /// verbatim into Documents as a `.tar[.gz|.xz]` /
+    /// `.docker.tar[.gz|.xz]` guest. Extraction happens in the guest on
+    /// first boot, where it runs as root and metadata survives.
+    private static func convertTar(
+        source: URL,
+        reader: Reader,
+        format: TarRootfs.Format,
+        base: String,
+        documents: URL,
+        progress: @escaping @Sendable (Double, String) -> Void
+    ) throws -> String {
+        // Peak additional space is the copy itself: the source is
+        // already on disk (wherever the picker found it) and is not
+        // counted again. The guest overlay that later holds the
+        // unpacked tree is a separate per-guest file, sized at boot
+        // time, so unpackedBytes is reported, not prechecked here.
+        try ensureFreeSpace(needed: reader.size, in: documents)
+        let info = try mapTarError {
+            try TarRootfs.validate(source: source, format: format) {
+                fraction, stage in
+                progress(0.02 + 0.48 * fraction, stage)
+            }
+        }
+        let ext =
+            info.kind == .docker
+            ? format.dockerFileExtension : format.fileExtension
+        let filename = try copyWhole(
+            reader: reader, base: base, extension: ext,
+            documents: documents, progress: progress,
+            progressRange: (0.5, 0.99))
+        progress(
+            1,
+            "Done — unpacks to \(formatGB(info.unpackedBytes)) "
+                + "on first boot")
+        return filename
+    }
+
+    /// Decompresses an xz/gzip-wrapped disk image (`.raw.xz`,
+    /// `.iso.xz`, `.qcow2.gz`, …) to a temp raw file in
+    /// `Documents/temp`, then converts the image inside. The temp file
+    /// is always removed, success or failure.
+    private static func convertWrappedDisk(
+        source: URL,
+        reader: Reader,
+        format: TarRootfs.Format,
+        base: String,
+        documents: URL,
+        progress: @escaping @Sendable (Double, String) -> Void,
+        depth: Int
+    ) throws -> String {
+        // Decompressed size: exact from the xz index when available.
+        // Gzip only stores the size modulo 4 GiB, so fall back to a
+        // 4x heuristic; either way the during-write guard below aborts
+        // cleanly if the real size outgrows the volume. Peak is the
+        // temp file plus the converted output (no larger than the
+        // decompressed image).
+        let estimate: UInt64
+        switch format {
+        case .xz:
+            estimate =
+                TarRootfs.xzUncompressedSize(source: source)
+                ?? saturatingMultiply(reader.size, 4)
+        case .gzip, .plain:
+            estimate = saturatingMultiply(reader.size, 4)
+        }
+        try ensureFreeSpace(
+            needed: saturatingDouble(estimate), in: documents)
+
+        let temp = try makeTempURL(documents: documents, extension: "raw")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        guard FileManager.default.createFile(atPath: temp.path, contents: nil)
+        else {
+            throw ConversionError.unreadable("cannot create a temporary file.")
+        }
+        _ = try mapTarError {
+            try TarRootfs.decompressToFile(
+                source: source, format: format, destination: temp,
+                progress: { fraction, stage in
+                    progress(0.02 + 0.48 * fraction, stage)
+                },
+                guard: { written in
+                    // Reserve room for the output still to come (at
+                    // most the decompressed size) on top of the temp
+                    // bytes already written.
+                    if let available = availableBytes(in: documents),
+                        available < written
+                    {
+                        throw ConversionError.insufficientSpace(
+                            needed: saturatingDouble(written),
+                            available: available + written)
+                    }
+                })
+        }
+        return try convertSync(
+            source: temp, documents: documents,
+            progress: { fraction, stage in
+                progress(0.5 + 0.5 * fraction, stage)
+            },
+            baseOverride: base, depth: depth + 1)
+    }
+
+    /// Maps `TarRootfs` failures onto the converter's error type so the
+    /// UI shows one consistent set of messages.
+    private static func mapTarError<T>(_ body: () throws -> T) throws -> T {
+        do {
+            return try body()
+        } catch let error as TarRootfs.TarError {
+            switch error {
+            case .corrupt(let detail):
+                throw ConversionError.corrupt(detail)
+            case .unsupported(let detail):
+                throw ConversionError.unsupported(detail)
+            case .unsafePath(let detail):
+                throw ConversionError.unsupported(
+                    "the tar contains an unsafe path: \(detail)")
+            case .noInit(let detail):
+                throw ConversionError.noRootFilesystem(detail)
+            }
+        }
+    }
+
+    // MARK: - Free space
+
+    /// Bytes the volume reports available for important usage, or nil
+    /// when the volume does not report it (then checks are skipped
+    /// rather than blocking conversion on a guess).
+    private static func availableBytes(in documents: URL) -> UInt64? {
+        let values = try? documents.resourceValues(forKeys: [
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey,
+        ])
+        if let important = values?.volumeAvailableCapacityForImportantUsage {
+            return UInt64(max(important, 0))
+        }
+        if let capacity = values?.volumeAvailableCapacity {
+            return UInt64(max(capacity, 0))
+        }
+        return nil
+    }
+
+    /// Fails before writing when the conversion's peak additional
+    /// bytes exceed the available space. `needed` counts only new
+    /// bytes (temp + output); the picked source already occupies its
+    /// space wherever it lives, including when it is already in
+    /// Documents, so it is never counted.
+    private static func ensureFreeSpace(
+        needed: UInt64, in documents: URL
+    ) throws {
+        guard let available = availableBytes(in: documents) else { return }
+        guard needed <= available else {
+            throw ConversionError.insufficientSpace(
+                needed: needed, available: available)
+        }
+    }
+
+    private static func saturatingDouble(_ value: UInt64) -> UInt64 {
+        value > UInt64.max / 2 ? UInt64.max : value * 2
+    }
+
+    private static func saturatingMultiply(
+        _ value: UInt64, _ factor: UInt64
+    ) -> UInt64 {
+        let (result, overflow) = value.multipliedReportingOverflow(by: factor)
+        return overflow ? UInt64.max : result
+    }
+
+    /// Decimal gigabytes with one decimal, for space messages.
+    static func formatGB(_ bytes: UInt64) -> String {
+        let gigabytes = Double(bytes) / 1_000_000_000
+        return String(format: "%.1f GB", gigabytes)
+    }
+
+    /// A fresh temp file URL under `Documents/temp`, on the same volume
+    /// the free-space checks measure (unlike the system temp directory,
+    /// whose volume accounting is opaque).
+    private static func makeTempURL(
+        documents: URL, extension ext: String
+    ) throws -> URL {
+        let directory = documents.appendingPathComponent(
+            "temp", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(
+                at: directory, withIntermediateDirectories: true)
+        } catch {
+            throw ConversionError.unreadable(
+                "cannot create Documents/temp: "
+                    + error.localizedDescription)
+        }
+        return directory.appendingPathComponent(
+            "kernarium-convert-\(UUID().uuidString).\(ext)")
     }
 
     // MARK: - Raw disk images
@@ -273,13 +520,20 @@ enum ImageConverter {
         let l2Entries = Int(clusterSize / 8)
         let l2Coverage = clusterSize * UInt64(l2Entries)
 
-        _ = documents
-        let raw = FileManager.default.temporaryDirectory
-            .appendingPathComponent(
-                "kernarium-convert-\(UUID().uuidString).raw")
+        // Temp raw lives in Documents/temp so the free-space precheck
+        // in the dispatch measures the volume it actually lands on.
+        let raw = try makeTempURL(documents: documents, extension: "raw")
         guard FileManager.default.createFile(atPath: raw.path, contents: nil)
         else {
             throw ConversionError.unreadable("cannot create a temporary file.")
+        }
+        // The caller removes the temp on success; a failed unpack must
+        // not leave a partial raw behind in Documents/temp.
+        var unpacked = false
+        defer {
+            if !unpacked {
+                try? FileManager.default.removeItem(at: raw)
+            }
         }
         let out: FileHandle
         do {
@@ -346,6 +600,7 @@ enum ImageConverter {
             }
         }
         try out.synchronize()
+        unpacked = true
         return raw
     }
 
@@ -561,11 +816,13 @@ enum ImageConverter {
         base: String,
         extension ext: String,
         documents: URL,
-        progress: @escaping @Sendable (Double, String) -> Void
+        progress: @escaping @Sendable (Double, String) -> Void,
+        progressRange: (start: Double, end: Double) = (0.1, 1)
     ) throws -> String {
         try copyRange(
             reader: reader, offset: 0, size: reader.size, base: base,
-            extension: ext, documents: documents, progress: progress)
+            extension: ext, documents: documents, progress: progress,
+            progressRange: progressRange)
     }
 
     private static func copyRange(
@@ -575,8 +832,16 @@ enum ImageConverter {
         base: String,
         extension ext: String,
         documents: URL,
-        progress: @escaping @Sendable (Double, String) -> Void
+        progress: @escaping @Sendable (Double, String) -> Void,
+        progressRange: (start: Double, end: Double) = (0.1, 1)
     ) throws -> String {
+        // Every output funnels through here, so this is the final
+        // free-space gate. When a temp file already exists (qcow2 /
+        // wrapped disk), its bytes are already deducted from the
+        // available space, so checking the output size alone is the
+        // correct remaining-peak check; the dispatch additionally
+        // prechecks temp + output before creating the temp.
+        try ensureFreeSpace(needed: size, in: documents)
         let filename = uniqueFilename(
             base: base, extension: ext, in: documents)
         let destination = documents.appendingPathComponent(filename)
@@ -601,7 +866,9 @@ enum ImageConverter {
                 try out.write(contentsOf: data)
                 done += UInt64(data.count)
                 progress(
-                    0.1 + 0.9 * Double(done) / Double(max(size, 1)),
+                    progressRange.start
+                        + (progressRange.end - progressRange.start)
+                        * Double(done) / Double(max(size, 1)),
                     "Writing \(filename)…")
             }
             try out.synchronize()
@@ -609,8 +876,29 @@ enum ImageConverter {
             try? FileManager.default.removeItem(at: destination)
             throw error
         }
-        progress(1, "Done")
+        progress(progressRange.end, "Done")
         return filename
+    }
+
+    /// Guest base name for a picked file: compound extensions are
+    /// stripped whole (`fedora.tar.xz` -> `fedora`, not `fedora.tar`;
+    /// `disk.raw.xz` -> `disk`), anything else loses one extension.
+    private static func baseName(for source: URL) -> String {
+        let filename = source.lastPathComponent
+        let lowered = filename.lowercased()
+        let compoundSuffixes = [
+            ".docker.tar.xz", ".docker.tar.gz", ".docker.tar",
+            ".tar.xz", ".tar.gz", ".tar",
+            ".raw.xz", ".img.xz", ".iso.xz", ".qcow2.xz", ".qcow.xz",
+            ".raw.gz", ".img.gz", ".iso.gz", ".qcow2.gz", ".qcow.gz",
+            ".xz", ".gz",
+        ]
+        for suffix in compoundSuffixes where lowered.hasSuffix(suffix) {
+            return sanitizedBaseName(
+                String(filename.dropLast(suffix.count)))
+        }
+        return sanitizedBaseName(
+            source.deletingPathExtension().lastPathComponent)
     }
 
     private static func sanitizedBaseName(_ name: String) -> String {

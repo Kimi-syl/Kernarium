@@ -49,6 +49,7 @@ CHARACTER = 0o020000
 
 REQUIRED_PROGRAMS = (
     "bin/busybox",
+    "bin/kernarium-resize-agent",
     "sbin/dumpe2fs",
     "sbin/e2fsck",
     "sbin/mke2fs",
@@ -58,15 +59,21 @@ REQUIRED_PROGRAMS = (
 # has no -E, so mkfs.ext4 must stay e2fsprogs'.
 REQUIRED_LINKS = {
     "bin/[": "busybox",
+    "bin/cat": "busybox",
     "bin/cp": "busybox",
     "bin/echo": "busybox",
+    "bin/gunzip": "busybox",
+    "bin/ln": "busybox",
     "bin/mkdir": "busybox",
     "bin/mount": "busybox",
     "bin/printf": "busybox",
+    "bin/rm": "busybox",
     "bin/sh": "busybox",
     "bin/sleep": "busybox",
     "bin/sync": "busybox",
+    "bin/tar": "busybox",
     "bin/umount": "busybox",
+    "bin/unxz": "busybox",
     "etc/mtab": "../proc/mounts",
     "sbin/blkid": "../bin/busybox",
     "sbin/mkfs.ext4": "mke2fs",

@@ -59,9 +59,25 @@ install -m 0755 "$target/bin/busybox" "$staging/bin/busybox"
 for program in dumpe2fs e2fsck mke2fs resize2fs; do
 	install -m 0755 "$target/sbin/$program" "$staging/sbin/$program"
 done
+# Console resize agent, compiled with the Buildroot cross toolchain and
+# carried in the base so every guest gets it (the boot /init starts it).
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+agent_source=$script_dir/../../boot-ramdisk/kernarium-resize-agent.c
+cross_gcc=
+for candidate in "${HOST_DIR:-/nonexistent}"/bin/*-linux-*-gcc; do
+	[ -x "$candidate" ] && cross_gcc=$candidate && break
+done
+[ -n "$cross_gcc" ] || {
+	printf '%s\n' "boot base: cross compiler for resize agent is missing" >&2
+	exit 1
+}
+"$cross_gcc" -Os -static -Wall -Wextra -Werror \
+	-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 \
+	-o "$staging/bin/kernarium-resize-agent" "$agent_source"
+chmod 0755 "$staging/bin/kernarium-resize-agent"
 install -m 0644 "$target/etc/passwd" "$staging/etc/passwd"
 install -m 0600 "$target/etc/shadow" "$staging/etc/shadow"
-for applet in sh cp echo mkdir mount printf sleep sync umount [; do
+for applet in sh cp echo mkdir mount printf sleep sync umount [ cat gunzip ln rm tar unxz; do
 	ln -s busybox "$staging/bin/$applet"
 done
 ln -s ../bin/busybox "$staging/sbin/blkid"

@@ -306,7 +306,8 @@ BR2_ARM64_PAGE_SIZE_16K=y' ;;
 	gzip -t "$image"
 	listing=$buildroot_output/boot-base.list
 	gzip -dc "$image" | cpio -it >"$listing" 2>/dev/null
-	for required in init bin/busybox bin/cp bin/printf bin/umount sbin/blkid \
+	for required in init bin/busybox bin/kernarium-resize-agent bin/cat bin/cp bin/gunzip bin/ln \
+		bin/printf bin/rm bin/tar bin/umount bin/unxz sbin/blkid \
 		sbin/dumpe2fs sbin/e2fsck sbin/mke2fs sbin/mkfs.ext4 \
 		sbin/resize2fs sbin/switch_root; do
 		grep -qx "\./$required\|$required" "$listing" ||

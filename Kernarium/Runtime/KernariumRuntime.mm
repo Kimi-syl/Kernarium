@@ -1389,17 +1389,55 @@ bool ext4Rootfs(const char* path)
     return rootfsExtension(path) == ".ext4";
 }
 
-/* The filesystem type the boot init mounts the image as, named by its
- * extension: a converted live image is squashfs, a carved partition ext4,
- * and everything else the EROFS the desktop images ship. */
-std::string rootfsType(const char* path)
+/* What the boot init does with the image, named by its filename: a
+ * converted live image is squashfs, a carved partition ext4, a tar
+ * rootfs archive or a docker-save archive is unpacked into the overlay
+ * upper layer on first boot (its format naming the archive's own
+ * compression), and everything else the EROFS the desktop images ship.
+ * The converter writes exactly these names; .docker.tar* is checked
+ * before .tar* so a docker archive is never read as a plain rootfs. */
+struct RootfsKind {
+    std::string type;
+    std::string format {"none"};
+};
+
+std::string rootfsName(const char* path)
 {
+    std::string name = std::filesystem::path {path}.filename().string();
+    std::transform(
+        name.begin(), name.end(), name.begin(),
+        [](unsigned char character) {
+            return static_cast<char>(std::tolower(character));
+        });
+    return name;
+}
+
+RootfsKind rootfsKind(const char* path)
+{
+    const std::string name = rootfsName(path);
+    if (name.ends_with(".docker.tar.xz"))
+        return {"docker", "xz"};
+    if (name.ends_with(".docker.tar.gz"))
+        return {"docker", "gz"};
+    if (name.ends_with(".docker.tar"))
+        return {"docker", "none"};
+    if (name.ends_with(".tar.xz"))
+        return {"tar", "xz"};
+    if (name.ends_with(".tar.gz"))
+        return {"tar", "gz"};
+    if (name.ends_with(".tar"))
+        return {"tar", "none"};
     const std::string extension = rootfsExtension(path);
     if (extension == ".ext4")
-        return "ext4";
+        return {"ext4", "none"};
     if (extension == ".squashfs")
-        return "squashfs";
-    return "erofs";
+        return {"squashfs", "none"};
+    return {"erofs", "none"};
+}
+
+bool archiveRootfs(const RootfsKind& kind)
+{
+    return kind.type == "tar" || kind.type == "docker";
 }
 
 bool immutableExt4Rootfs(const char* path)
@@ -1591,10 +1629,13 @@ std::string fbconFontArgument(uint32_t dotsPerInch)
  * overlay whose writable layer is a fresh ext4 filesystem on the overlay
  * disk, ubd1, and then the image's own init. Kernarium/README.md and
  * tools/rootfs/boot-ramdisk/README.md own the contract. */
-std::string bootParameters(const std::string& rootType)
+std::string bootParameters(
+    const std::string& rootType, const std::string& rootFormat)
 {
     std::string parameters {"UML_BOOT_ROOT=/dev/ubda\nUML_BOOT_ROOT_TYPE="};
     parameters.append(rootType);
+    parameters.append("\nUML_BOOT_ROOT_FORMAT=");
+    parameters.append(rootFormat);
     parameters.append(
         "\nUML_BOOT_UPPER=ext4\n"
         "UML_BOOT_UPPER_DEVICE=/dev/ubdb\n"
@@ -1610,7 +1651,10 @@ class RunInitrd final {
 public:
     /* `payload` is a padded newc segment appended after the runtime's own,
      * whose files replace the runtime's. */
-    RunInitrd(const std::string& rootType, std::span<const std::byte> payload)
+    RunInitrd(
+        const std::string& rootType,
+        const std::string& rootFormat,
+        std::span<const std::byte> payload)
     {
         const std::filesystem::path directory {
             NSTemporaryDirectory().fileSystemRepresentation};
@@ -1642,7 +1686,7 @@ public:
                     uml_boot_init_end - uml_boot_init_start)}),
             0755,
             0);
-        const std::string parameters = bootParameters(rootType);
+        const std::string parameters = bootParameters(rootType, rootFormat);
         archive.addFile(
             "/boot.env",
             std::as_bytes(std::span {parameters.data(), parameters.size()}),
@@ -1733,9 +1777,11 @@ struct GuestRequest final {
     std::string rootfsPath;
     std::string overlayPath;
     bool derivativeRootfs {};
-    /* The root image's filesystem type for /boot.env (erofs, ext4 or
-     * squashfs), from its extension. */
+    /* The root image's kind for /boot.env (erofs, ext4, squashfs, tar
+     * or docker, and an archive's xz, gz or none format), from its
+     * filename. */
     std::string rootfsType {"erofs"};
+    std::string rootfsFormat {"none"};
     /* The image boot's request, which replaces the rootfs, the overlay and the
      * run's initrd: the guest then has the image, the data disk and the seed
      * as its disks and boots the image's own init. */
@@ -1748,6 +1794,19 @@ struct GuestRequest final {
 #endif
 #endif
 };
+
+#if !KERNARIUM_RUNTIME_ANDROID_GUEST
+/* Desktop images boot to their graphical target; an archive root is a
+ * container image with no graphical target to reach, so it boots to
+ * multi-user and its serial getty. The automation harness can still
+ * name a unit of its own. */
+std::string defaultSystemdUnit(const GuestRequest& request)
+{
+    if (request.rootfsType == "tar" || request.rootfsType == "docker")
+        return "multi-user.target";
+    return "graphical.target";
+}
+#endif
 
 /* There is no bootloader to take the request `reboot bootloader` leaves in the
  * misc partition, and left in place it stops Android's init from writing the
@@ -2404,8 +2463,9 @@ private:
         }
 #else
         if (!request_.image) {
-            /* A sealed ext4 derivative is attached read-only; the per-run
-             * /init mounts either kind of image beneath the overlay. */
+            /* A sealed ext4 derivative and an archive root are attached
+             * read-only; the per-run /init mounts the one beneath the
+             * overlay and unpacks the other into it. */
             if (request_.derivativeRootfs)
                 arguments.emplace_back("ubd0cr=" + request_.rootfsPath);
             arguments.emplace_back("systemd.unit=" + request_.systemdUnit);
@@ -2967,8 +3027,14 @@ int runtimeRun(
             }
             request.rootfsPath = rootfs;
             request.overlayPath = overlayPath;
-            request.derivativeRootfs = ext4Rootfs(rootfs);
-        request.rootfsType = rootfsType(rootfs);
+            const RootfsKind kind = rootfsKind(rootfs);
+            /* derivativeRootfs is the read-only ubd0cr attach: an ext4
+             * derivative the guest must not write, and an archive the
+             * guest only reads while unpacking it. */
+            request.derivativeRootfs =
+                ext4Rootfs(rootfs) || archiveRootfs(kind);
+            request.rootfsType = kind.type;
+            request.rootfsFormat = kind.format;
         }
 #endif
         /* A stop asked for before this run is not carried into it, and the
@@ -3124,23 +3190,26 @@ int runtimeRun(
                         "and target %s\n",
                         automation->payload().size(),
                         automation->systemdUnit().empty()
-                            ? "graphical.target"
+                            ? defaultSystemdUnit(request).c_str()
                             : automation->systemdUnit().c_str());
                 initrd.emplace(
                     request.rootfsType,
+                    request.rootfsFormat,
                     automation ? automation->payload()
                                : std::span<const std::byte> {});
                 request.automation = automation.get();
                 request.systemdUnit =
                     automation && !automation->systemdUnit().empty()
                     ? automation->systemdUnit()
-                    : std::string {"graphical.target"};
+                    : defaultSystemdUnit(request);
             }
 #else
             if (!request.image) {
                 initrd.emplace(
-                    request.rootfsType, std::span<const std::byte> {});
-                request.systemdUnit = "graphical.target";
+                    request.rootfsType,
+                    request.rootfsFormat,
+                    std::span<const std::byte> {});
+                request.systemdUnit = defaultSystemdUnit(request);
             }
 #endif
             if (initrd)

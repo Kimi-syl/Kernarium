@@ -9,6 +9,8 @@ import UniformTypeIdentifiers
 struct BootMenuEntry: Identifiable, Equatable {
     enum Kind: Equatable {
         case image
+        case tarRootfs
+        case dockerArchive
         case bundle
         case overlay
     }
@@ -24,6 +26,8 @@ struct BootMenuEntry: Identifiable, Equatable {
     var systemImage: String {
         switch kind {
         case .image: "internaldrive"
+        case .tarRootfs: "archivebox"
+        case .dockerArchive: "shippingbox.fill"
         case .bundle: "shippingbox"
         case .overlay: "externaldrive.badge.timemachine"
         }
@@ -36,7 +40,9 @@ struct BootMenuEntry: Identifiable, Equatable {
         let kindName =
             switch kind {
             case .image: "Linux image"
-            case .bundle: "Guest bundle"
+            case .tarRootfs: "Tar rootfs"
+            case .dockerArchive: "Docker archive"
+            case .bundle: "Android guest"
             case .overlay: "Overlay disk"
             }
         guard let modified else { return "\(kindName) · \(size)" }
@@ -49,6 +55,9 @@ struct BootMenuEntry: Identifiable, Equatable {
 /// pick a guest to boot, manage the files in Documents, or import a new one.
 struct BootMenuView: View {
     let boot: (String) -> Void
+    /// The guest running now, when the menu is shown over it for a switch.
+    /// Its row offers no Boot button, and other rows say Switch.
+    var runningFilename: String?
 
     @State private var entries: [BootMenuEntry] = []
     @State private var activeFilename = ""
@@ -58,6 +67,7 @@ struct BootMenuView: View {
     @State private var renameText = ""
     @State private var deleteTarget: BootMenuEntry?
     @State private var errorMessage: String?
+    @State private var settingsTarget: BootMenuEntry?
 
     private let documents = RootfsImage.documentsDirectory
     private let defaults = UserDefaults.standard
@@ -69,7 +79,10 @@ struct BootMenuView: View {
                     if entries.filter(\.isBootable).isEmpty {
                         Text(
                             "No guest images yet. Import an .ext4, .erofs or "
-                                + ".squashfs image, or a .\(GuestBundle.pathExtension) bundle."
+                                + ".squashfs image, a .tar, .tar.gz or .tar.xz "
+                                + "rootfs, a .docker.tar, .docker.tar.gz or "
+                                + ".docker.tar.xz archive, or a "
+                                + ".\(GuestBundle.pathExtension) bundle."
                         )
                         .foregroundStyle(.secondary)
                     }
@@ -117,7 +130,7 @@ struct BootMenuView: View {
         .onAppear { reload() }
         .fileImporter(
             isPresented: $showingImporter,
-            allowedContentTypes: [.data, .item, .diskImage],
+            allowedContentTypes: Self.importableTypes,
             allowsMultipleSelection: true
         ) { result in
             switch result {
@@ -162,6 +175,9 @@ struct BootMenuView: View {
         } message: {
             Text(errorMessage ?? "")
         }
+        .sheet(item: $settingsTarget) { entry in
+            GuestSettingsSheet(entry: entry, defaults: defaults)
+        }
     }
 
     @ViewBuilder
@@ -183,9 +199,17 @@ struct BootMenuView: View {
                     .accessibilityLabel("Active guest")
             }
             if entry.isBootable {
-                Button("Boot") { boot(entry.name) }
+                if entry.name == runningFilename {
+                    Text("Running")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Button(runningFilename == nil ? "Boot" : "Switch") {
+                        boot(entry.name)
+                    }
                     .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("bootMenuBoot-\(entry.name)")
+                }
             }
         }
         .contentShape(Rectangle())
@@ -225,12 +249,36 @@ struct BootMenuView: View {
             } label: {
                 Label("Rename", systemImage: "pencil")
             }
+            if entry.isBootable {
+                Button {
+                    settingsTarget = entry
+                } label: {
+                    Label("Guest settings", systemImage: "gearshape")
+                }
+            }
             Button(role: .destructive) {
                 deleteTarget = entry
             } label: {
                 Label("Delete", systemImage: "trash")
             }
         }
+    }
+
+    /// Everything the menu can list. The picker sees only the last
+    /// extension, so `gz`/`xz` stand for the double-extension archive
+    /// guests; generic data stays, as before, for oddly named images.
+    private static var importableTypes: [UTType] {
+        var types: [UTType] = [.data, .item, .diskImage]
+        let extensions = [
+            "ext4", "erofs", "squashfs", "tar", "gz", "xz",
+            GuestBundle.pathExtension,
+        ]
+        for ext in extensions {
+            if let type = UTType(filenameExtension: ext) {
+                types.append(type)
+            }
+        }
+        return types
     }
 
     private func reload() {
@@ -266,7 +314,12 @@ struct BootMenuView: View {
             } else if RootfsImage.validatedFilename(name) != nil,
                 values?.isRegularFile == true
             {
-                kind = .image
+                kind =
+                    switch RootfsImage.archiveKind(forFilename: name) {
+                    case .tarRootfs: .tarRootfs
+                    case .dockerArchive: .dockerArchive
+                    case nil: .image
+                    }
             } else {
                 return nil
             }
@@ -307,8 +360,9 @@ struct BootMenuView: View {
                 at: documents.appendingPathComponent(target.name),
                 to: documents.appendingPathComponent(newName)
             )
-            // Keep the overlay with its image.
-            if target.kind == .image {
+            // Keep the overlay with its image. Archive guests have one too:
+            // it holds the unpacked rootfs and all later guest state.
+            if [.image, .tarRootfs, .dockerArchive].contains(target.kind) {
                 let oldOverlay = documents.appendingPathComponent(
                     OverlayDisk.filename(forRootfs: target.name)
                 )
@@ -324,6 +378,7 @@ struct BootMenuView: View {
                 }
             }
             if activeFilename == target.name { setActive(newName) }
+            GuestSettings.rename(from: target.name, to: newName, defaults: defaults)
             reload()
         } catch {
             errorMessage = error.localizedDescription
@@ -337,6 +392,7 @@ struct BootMenuView: View {
             try FileManager.default.removeItem(
                 at: documents.appendingPathComponent(target.name)
             )
+            GuestSettings.remove(filename: target.name, defaults: defaults)
             reload()
         } catch {
             errorMessage = error.localizedDescription

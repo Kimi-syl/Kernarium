@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import Combine
+import Darwin
 import Foundation
 import GhosttyTerminal
 import SwiftUI
@@ -9,8 +10,9 @@ import UIKit
 /// The guest serial console, rendered by Ghostty over a host-managed byte
 /// stream: guest output is fed to the terminal, and the bytes the terminal
 /// produces (encoded keys, pastes, and replies to the guest's queries) are
-/// written back to the guest. No process is spawned, and the console has no
-/// window size of its own, so terminal resizes are not forwarded.
+/// written back to the guest. No process is spawned. Grid resizes are
+/// forwarded to the guest's resize agent over vsock (see
+/// ConsoleResizeForwarder); without an agent they are dropped.
 @MainActor
 final class SerialConsoleController: ObservableObject {
     /// Receives the bytes the terminal sends to the guest. Ghostty calls it
@@ -48,6 +50,13 @@ final class SerialConsoleController: ObservableObject {
     /// any software keyboard. A tap on the terminal changes it as well as
     /// the application's keyboard button.
     @Published private(set) var isFocused = false
+    /// A long-press selection request from Ghostty, presented as a
+    /// selectable text sheet by the console view. Ghostty owns the
+    /// long-press detection and the viewport snapshot; the host only
+    /// presents it, because the terminal surface itself has no
+    /// UIKit selection UI.
+    @Published var selectionRequest: TerminalTextSelectionRequest?
+    private let resizeForwarder: ConsoleResizeForwarder
 
     convenience init() {
         self.init(input: { SerialConsoleController.sendToGuest($0) })
@@ -57,7 +66,15 @@ final class SerialConsoleController: ObservableObject {
     /// Creates a console whose input goes to `input` and which does not
     /// observe the runtime until `startObserving()` is called.
     init(input: @escaping InputSink) {
-        session = InMemoryTerminalSession(write: input, resize: { _ in })
+        let forwarder = ConsoleResizeForwarder()
+        resizeForwarder = forwarder
+        session = InMemoryTerminalSession(
+            write: input,
+            resize: { viewport in
+                forwarder.forward(
+                    columns: viewport.columns, rows: viewport.rows)
+            }
+        )
         terminal = TerminalController(
             configuration: Self.terminalConfiguration,
             theme: Self.terminalTheme
@@ -154,6 +171,16 @@ extension SerialConsoleController: TerminalSurfaceOpenURLDelegate {
     func terminalDidRequestOpenURL(_: String, kind _: TerminalOpenURLKind) {}
 }
 
+extension SerialConsoleController:
+    TerminalSurfaceTextSelectionRequestDelegate
+{
+    func terminalDidRequestTextSelection(
+        _ request: TerminalTextSelectionRequest
+    ) {
+        selectionRequest = request
+    }
+}
+
 extension SerialConsoleController: TerminalSurfaceFocusDelegate {
     /// Focus is the console's keyboard: the application's keyboard button
     /// follows it, and the console makes room for keyboard UI only while it
@@ -200,23 +227,31 @@ final class SerialConsoleTerminalView: TerminalView {
                 alt: stickyActivation(for: .alt)
             )
         }
-        // Two-finger swipes move the cursor; one finger keeps Ghostty's
-        // scroll and selection. There is no cursor-position API, so a
-        // tap cannot be turned into a cell delta.
-        for (direction, key) in [
-            (UISwipeGestureRecognizer.Direction.left, TerminalKey.arrowLeft),
-            (.right, .arrowRight),
-            (.up, .arrowUp),
-            (.down, .arrowDown),
-        ] {
-            let swipe = UISwipeGestureRecognizer(
-                target: self, action: #selector(handleCursorSwipe(_:))
-            )
-            swipe.direction = direction
-            swipe.numberOfTouchesRequired = 2
-            swipe.accessibilityLabel = "Cursor swipe \(direction)"
-            addGestureRecognizer(swipe)
-            cursorSwipeKeys[ObjectIdentifier(swipe)] = key
+        // One-finger swipes move the cursor (two-finger also works).
+        // Two-finger-only proved too hard to land and kept resizing
+        // the terminal instead. A swipe is a quick flick; slow drags
+        // still scroll/select via Ghostty's own recognizers, which
+        // are made to wait for the swipes to fail (see
+        // wireCursorSwipePrecedence). There is no cursor-position
+        // API, so a tap cannot be turned into a cell delta.
+        for touches in [1, 2] {
+            for (direction, key) in [
+                (UISwipeGestureRecognizer.Direction.left, TerminalKey.arrowLeft),
+                (.right, .arrowRight),
+                (.up, .arrowUp),
+                (.down, .arrowDown),
+            ] {
+                let swipe = UISwipeGestureRecognizer(
+                    target: self, action: #selector(handleCursorSwipe(_:))
+                )
+                swipe.direction = direction
+                swipe.numberOfTouchesRequired = touches
+                swipe.accessibilityLabel =
+                    "Cursor swipe \(direction) \(touches) finger"
+                addGestureRecognizer(swipe)
+                cursorSwipeKeys[ObjectIdentifier(swipe)] = key
+                cursorSwipes.append(swipe)
+            }
         }
     }
 
@@ -226,6 +261,34 @@ final class SerialConsoleTerminalView: TerminalView {
     }
 
     private var cursorSwipeKeys: [ObjectIdentifier: TerminalKey] = [:]
+    private var cursorSwipes: [UISwipeGestureRecognizer] = []
+    private var wiredRecognizers: Set<ObjectIdentifier> = []
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        wireCursorSwipePrecedence()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        wireCursorSwipePrecedence()
+    }
+
+    /// Ghostty's scroll/selection pans must not steal a cursor flick:
+    /// they wait until the one-finger swipes have failed, which a slow
+    /// drag settles quickly. Recognizers Ghostty adds later are wired
+    /// on the next layout.
+    private func wireCursorSwipePrecedence() {
+        for recognizer in gestureRecognizers ?? []
+        where !(recognizer is UISwipeGestureRecognizer) {
+            let id = ObjectIdentifier(recognizer)
+            guard !wiredRecognizers.contains(id) else { continue }
+            wiredRecognizers.insert(id)
+            for swipe in cursorSwipes where swipe.numberOfTouchesRequired == 1 {
+                recognizer.require(toFail: swipe)
+            }
+        }
+    }
 
     @objc private func handleCursorSwipe(_ swipe: UISwipeGestureRecognizer) {
         if let key = cursorSwipeKeys[ObjectIdentifier(swipe)] {
@@ -464,7 +527,26 @@ final class SerialConsoleHostView: UIView {
     }
 }
 
-struct SerialConsoleView: UIViewRepresentable {
+struct SerialConsoleView: View {
+    @ObservedObject var controller: SerialConsoleController
+    let isVisible: Bool
+
+    var body: some View {
+        SerialConsoleRepresentable(controller: controller, isVisible: isVisible)
+            .sheet(
+                isPresented: Binding(
+                    get: { controller.selectionRequest != nil },
+                    set: { if !$0 { controller.selectionRequest = nil } }
+                )
+            ) {
+                if let request = controller.selectionRequest {
+                    SerialConsoleSelectionSheet(request: request)
+                }
+            }
+    }
+}
+
+private struct SerialConsoleRepresentable: UIViewRepresentable {
     /// Carried by the terminal itself, the element that takes keyboard focus.
     static let accessibilityIdentifier = "serialConsoleView"
 
@@ -490,4 +572,107 @@ struct SerialConsoleView: UIViewRepresentable {
     ) {
         (view.terminal.delegate as? SerialConsoleController)?.detach(view.terminal)
     }
+}
+
+/// Forwards Ghostty grid resizes to the guest resize agent over vsock.
+/// The console byte stream has no winsize channel, so the agent applies
+/// TIOCSWINSZ to the guest's ttyS0 and the foreground process group gets
+/// SIGWINCH. Protocol: one ASCII line "columns rows\n" per resize on a
+/// long-lived stream to vsock port 1025. Images without the agent refuse
+/// the connection; that is retried with backoff and never blocks typing.
+final class ConsoleResizeForwarder: @unchecked Sendable {
+    static let vsockPort: UInt32 = 1025
+
+    private let queue = DispatchQueue(
+        label: "kernarium.console-resize", qos: .utility)
+    private var descriptor: Int32 = -1
+    private var pending: (columns: UInt16, rows: UInt16)?
+    private var lastSent: (columns: UInt16, rows: UInt16)?
+    private var retryScheduled = false
+
+    func forward(columns: UInt16, rows: UInt16) {
+        guard columns > 0, rows > 0 else { return }
+        queue.async { [self] in
+            pending = (columns, rows)
+            flush()
+        }
+    }
+
+    private func flush() {
+        guard let size = pending else { return }
+        if let lastSent, lastSent == size { pending = nil; return }
+        if descriptor < 0 {
+            // Blocks up to the timeout; this queue is ours alone.
+            let fd = kernarium_runtime_loader_connect_vsock(
+                Self.vsockPort, 2000)
+            guard fd >= 0 else { scheduleRetry(); return }
+            descriptor = fd
+            lastSent = nil
+        }
+        let line = "\(size.columns) \(size.rows)\n"
+        let sent = line.withCString { pointer in
+            write(descriptor, pointer, strlen(pointer))
+        }
+        if sent == line.utf8.count {
+            lastSent = size
+            pending = nil
+        } else {
+            close(descriptor)
+            descriptor = -1
+            scheduleRetry()
+        }
+    }
+
+    private func scheduleRetry() {
+        guard !retryScheduled else { return }
+        retryScheduled = true
+        queue.asyncAfter(deadline: .now() + 2) { [self] in
+            retryScheduled = false
+            flush()
+        }
+    }
+}
+
+/// The long-press selection sheet: the viewport snapshot in a selectable
+/// text view, pre-selected at Ghostty's anchor range, so the standard
+/// iOS copy menu and drag handles work exactly as in other apps.
+struct SerialConsoleSelectionSheet: View {
+    let request: TerminalTextSelectionRequest
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            SelectionTextView(request: request)
+                .navigationTitle("Select text")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }
+                    }
+                }
+        }
+    }
+}
+
+private struct SelectionTextView: UIViewRepresentable {
+    let request: TerminalTextSelectionRequest
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.isEditable = false
+        view.isSelectable = true
+        view.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
+        view.text = request.text
+        if let range = request.anchorRange,
+            range.location + range.length <= (request.text as NSString).length
+        {
+            view.selectedRange = range
+            view.scrollRangeToVisible(range)
+        } else {
+            view.selectAll(nil)
+        }
+        return view
+    }
+
+    func updateUIView(_ view: UITextView, context: Context) {}
 }

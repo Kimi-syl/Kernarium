@@ -235,9 +235,16 @@ struct EmulatorSettingsView: View {
                     }
 
                     Text(
-                        "EROFS, ext4 and squashfs images and .\(GuestBundle.pathExtension) "
-                            + "guest bundles are loaded from Documents. Convert "
-                            + "turns an ISO, qcow2 or raw disk image into one."
+                        "EROFS, ext4 and squashfs images, .tar, .tar.gz and "
+                            + ".tar.xz rootfs archives, .docker.tar, "
+                            + ".docker.tar.gz and .docker.tar.xz archives, and "
+                            + ".\(GuestBundle.pathExtension) guest bundles are "
+                            + "loaded from Documents. Tar and Docker guests "
+                            + "unpack into their overlay disk on first boot "
+                            + "and sign in as root on the serial console, so "
+                            + "give the overlay room for the unpacked system. "
+                            + "Convert turns an ISO, qcow2, raw or .xz disk "
+                            + "image, or a tar or Docker archive, into a guest."
                     )
                 }
 
@@ -312,7 +319,7 @@ struct EmulatorSettingsView: View {
     /// generic data so raw images with odd names can still be picked.
     private static var convertibleTypes: [UTType] {
         var types: [UTType] = [.data, .item, .diskImage]
-        for ext in ["iso", "qcow2", "qcow", "raw", "img", "ext4", "erofs", "squashfs"] {
+        for ext in ["iso", "qcow2", "qcow", "raw", "img", "ext4", "erofs", "squashfs", "tar", "xz", "gz"] {
             if let type = UTType(filenameExtension: ext) {
                 types.append(type)
             }

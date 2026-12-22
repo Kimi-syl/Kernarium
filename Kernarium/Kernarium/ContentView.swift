@@ -17,6 +17,7 @@ struct ContentView: View {
     @State private var framebufferKeyboardVisible = false
     @State private var specialKeysExpanded = false
     @State private var settingsPresented = false
+    @State private var switchMenuPresented = false
     /// Whether the window scene fills the screen. Until the view is in a
     /// scene, it is taken to be a window, which is the system's own default.
     @State private var sceneCoversScreen = false
@@ -70,7 +71,9 @@ struct ContentView: View {
                             result: result,
                             requested: launcher.stopRequested,
                             memoryMiB: launcher.runMemoryMiB
-                        )
+                        ),
+                        showBootMenu: result == 0
+                            ? { launcher.showBootMenuAfterEnd() } : nil
                     )
                     .padding()
                 } else if let warning = launcher.gpuBudgetWarning {
@@ -110,6 +113,26 @@ struct ContentView: View {
                     launcher.approveBoot(filename: filename)
                 }
             }
+        }
+        .sheet(isPresented: $switchMenuPresented) {
+            BootMenuView(
+                boot: { filename in
+                    switchMenuPresented = false
+                    launcher.requestSwitch(filename: filename)
+                },
+                runningFilename: launcher.runningGuestName
+            )
+        }
+        .alert(
+            "Cannot switch guest",
+            isPresented: Binding(
+                get: { launcher.switchRefusal != nil },
+                set: { if !$0 { launcher.dismissSwitchRefusal() } }
+            )
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(launcher.switchRefusal ?? "")
         }
         .ignoresSafeArea(.keyboard)
         .overlay {
@@ -205,9 +228,22 @@ struct ContentView: View {
     private var floatingButtonsContent: some View {
         VStack(alignment: .trailing, spacing: FloatingControlMetrics.spacing) {
             settingsButton
+            if launcher.phase == .running {
+                switchGuestButton
+            }
             displayModeButton
             keyboardButton
             specialKeysRow
+        }
+    }
+
+    private var switchGuestButton: some View {
+        floatingIconButton(
+            systemName: "arrow.triangle.swap",
+            accessibilityLabel: "Switch guest",
+            identifier: "switchGuestButton"
+        ) {
+            switchMenuPresented = true
         }
     }
 
@@ -417,14 +453,24 @@ struct GuestRunEnd: Equatable {
 /// switch between them.
 private struct GuestEndedNotice: View {
     let end: GuestRunEnd
+    /// Offered after a clean power-off, when another guest of the loaded
+    /// flavour may start in this process.
+    var showBootMenu: (() -> Void)?
 
     var body: some View {
-        GuestNoticeCard(
-            systemName: end.systemName,
-            title: end.title,
-            message: end.message
-        )
-        .accessibilityElement(children: .combine)
+        VStack(spacing: 12) {
+            GuestNoticeCard(
+                systemName: end.systemName,
+                title: end.title,
+                message: end.message
+            )
+            if let showBootMenu {
+                Button("Boot menu") { showBootMenu() }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("guestEndedBootMenuButton")
+            }
+        }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("guestEndedNotice")
     }
 }
@@ -453,9 +499,12 @@ enum MissingRootfsText {
     static func message(filename: String) -> String {
         "Kernarium is set to boot \(filename), but that file is not in "
             + "its Documents folder. Copy an .ext4, .erofs or .squashfs "
-            + "image into Documents with the Files app, or convert an ISO, "
-            + "qcow2 or raw image in Settings \u{203A} Storage, select it "
-            + "as the root filesystem, and relaunch Kernarium."
+            + "image, a .tar, .tar.gz or .tar.xz rootfs, or a .docker.tar, "
+            + ".docker.tar.gz or .docker.tar.xz archive into Documents with "
+            + "the Files app, or convert an ISO, qcow2, raw or .xz disk "
+            + "image, or a tar or Docker archive, in Settings "
+            + "\u{203A} Storage, select it as the root filesystem, and "
+            + "relaunch Kernarium."
     }
 }
 
@@ -726,8 +775,9 @@ enum OverlayDisk {
     static let suffix = ".overlay.ext4"
 
     static func filename(forRootfs rootfsFilename: String) -> String {
-        let base = (rootfsFilename as NSString).deletingPathExtension
-        return base + suffix
+        // Full double suffix for archive guests (`fedora.tar.xz` ->
+        // `fedora.overlay.ext4`); plain images are unchanged.
+        RootfsImage.guestBaseName(forFilename: rootfsFilename) + suffix
     }
 
     static func isOverlayFilename(_ filename: String) -> Bool {
@@ -951,6 +1001,16 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
     private var restartIndicator = GuestRestartIndicator()
     /// The name the running guest's own settings are stored under.
     private(set) var runningGuestName: String?
+    /// The runtime flavour this process has loaded, if any. The loader
+    /// latches one flavour for the process, so a switch across flavours
+    /// cannot be served without relaunching.
+    private(set) var loadedFlavor: GuestFlavor?
+    /// A guest to boot as soon as the running one has powered off cleanly.
+    private var pendingSwitchFilename: String?
+    @Published private(set) var switchRefusal: String?
+    /// The view and geometry of the last start, for starting the next
+    /// guest without waiting for a layout.
+    private var lastStart: (GuestMetalView, GuestDisplayGeometry)?
     private(set) var runningGuestIsAndroid = false
     /// The application asked the run to stop, which is how a run the person
     /// ended ends.
@@ -1002,9 +1062,17 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         applicationActive: Bool? = nil,
         session: BackgroundSession? = nil
     ) {
+        var configuration = configuration
+        if let autoBoot = GuestSettings.autoBootFilename(),
+            RootfsImage.selection(named: autoBoot) != nil
+        {
+            configuration.rootfsFilename = autoBoot
+            bootMenuVisible = false
+        } else {
+            bootMenuVisible = !configuration.autoBootLast
+                && ProcessInfo.processInfo.environment[RootfsImage.environmentKey] == nil
+        }
         self.configuration = configuration
-        bootMenuVisible = !configuration.autoBootLast
-            && ProcessInfo.processInfo.environment[RootfsImage.environmentKey] == nil
         // An iPad's own Apple Pencil, and not the iPad app on a Mac or on a
         // Vision Pro (`GuestApplicationHost.hasStylusDevice`).
         stylus =
@@ -1048,10 +1116,62 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
     /// remembered guest, and the next layout starts it.
     func approveBoot(filename: String) {
         guard RootfsImage.validatedFilename(filename) != nil else { return }
+        if let loadedFlavor,
+            let selection = RootfsImage.selection(named: filename),
+            selection.flavor != loadedFlavor
+        {
+            switchRefusal = crossFlavorMessage
+            return
+        }
         configuration.rootfsFilename = filename
+        configuration = GuestSettings.load(filename: filename)
+            .applied(to: configuration)
         configuration.save()
         missingRootfs = nil
         bootMenuVisible = false
+        // After a clean power-off no layout may come to start the next
+        // guest; the last start's view and geometry serve again. At
+        // launch lastStart is nil and layout starts it as before.
+        if phase == .idle, let (view, geometry) = lastStart {
+            start(view: view, geometry: geometry)
+        }
+    }
+
+    private var crossFlavorMessage: String {
+        "Android and Linux guests use different runtimes, and this "
+            + "process has already loaded one. Relaunch Kernarium to "
+            + "boot the other kind."
+    }
+
+    func dismissSwitchRefusal() { switchRefusal = nil }
+
+    /// Switches to another guest without relaunching: the running guest
+    /// is asked to power off (power key, so it shuts down cleanly), and
+    /// the chosen guest boots when the run returns success. A host stop
+    /// would leave the process unusable for another run, so it is never
+    /// used here. Cross-flavour switches are refused: the loader latches
+    /// one runtime flavour per process.
+    func requestSwitch(filename: String) {
+        guard phase == .running, filename != runningGuestName else { return }
+        guard let selection = RootfsImage.selection(named: filename) else {
+            switchRefusal = "\(filename) is not in Documents."
+            return
+        }
+        guard selection.flavor == loadedFlavor else {
+            switchRefusal = crossFlavorMessage
+            return
+        }
+        pendingSwitchFilename = filename
+        GuestSpecialKey.power.press()
+    }
+
+    /// After a manual clean power-off, offers the boot menu again; picking
+    /// a guest starts it in this process.
+    func showBootMenuAfterEnd() {
+        guard case .ended = phase else { return }
+        phase = .idle
+        stopRequested = false
+        bootMenuVisible = true
     }
 
     fileprivate func start(
@@ -1059,6 +1179,7 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         geometry: GuestDisplayGeometry
     ) {
         guard phase == .idle, !bootMenuVisible else { return }
+        lastStart = (view, geometry)
         guard
             let rootfsFilename = RootfsImage.selectedFilename(
                 configuredFilename: configuration.rootfsFilename
@@ -1120,8 +1241,10 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
             ) == 0
         else {
             print("Kernarium: cannot load the runtime")
+            bootMenuVisible = true
             return
         }
+        loadedFlavor = selection.flavor
         // A guest that restarts itself is booted again inside the run; the
         // runtime says when, so the application can show it and apply what
         // belongs to a kernel to the new one.
@@ -1301,6 +1424,20 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         restartIndicator.runEnded()
         restarting = false
         phase = .ended(result: result)
+        if let pending = pendingSwitchFilename {
+            pendingSwitchFilename = nil
+            if result == 0 {
+                // Clean power-off: the process may start another run.
+                phase = .idle
+                stopRequested = false
+                approveBoot(filename: pending)
+            } else {
+                switchRefusal =
+                    "The guest did not power off cleanly, so Kernarium "
+                    + "cannot switch in this process. Relaunch to boot "
+                    + "\(pending)."
+            }
+        }
         updateStylus()
         UIApplication.shared.isIdleTimerDisabled = false
         print("Kernarium: runtime returned \(result)")
