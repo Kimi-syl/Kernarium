@@ -416,7 +416,13 @@ foreach(
     list(APPEND C_SOURCES ${SCOPED_C_SOURCES})
 endforeach()
 list(REMOVE_DUPLICATES C_SOURCES)
-set(ALLOWED_C_SOURCES "${SOURCE_ROOT}/tests/consumer/apple/main.c")
+set(
+    ALLOWED_C_SOURCES
+    "${SOURCE_ROOT}/tests/consumer/apple/main.c"
+    # Guest-side console resize agent: compiled static by the boot-base
+    # post-build into the guest initramfs, not into the host project.
+    "${SOURCE_ROOT}/tools/rootfs/boot-ramdisk/kernarium-resize-agent.c"
+)
 foreach(PATH IN LISTS C_SOURCES)
     if(PATH IN_LIST ALLOWED_C_SOURCES)
         # The installed-package acceptance is a genuine C consumer and is
