@@ -1,5 +1,6 @@
 name: Build Kernarium IPA (unsigned)
 
+
 # Builds the Kernarium app (not Andarium) from this fork and produces an
 # unsigned, sideloadable IPA for AltStore/SideStore re-signing.
 # Place at .github/workflows/build-kernarium.yml in the fork.
@@ -380,3 +381,4 @@ jobs:
           path: .build/Kernarium-unsigned.ipa
           if-no-files-found: error
           retention-days: 30
+# Rebuild trigger 2026-12-22: clipboard OSC52 + missing rootfs notice (ac67123)
