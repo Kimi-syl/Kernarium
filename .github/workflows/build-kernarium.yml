@@ -14,33 +14,14 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: build-kernarium
   cancel-in-progress: false
 
 jobs:
-  boot-base:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Buildroot prerequisites
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cpio curl gzip make python3 tar unzip rsync bc file wget git libncurses-dev
-      - name: Build boot base (aarch64)
-        run: |
-          tools/rootfs/starter/build-all.sh --work "$RUNNER_TEMP/boot-base-work" --output "$RUNNER_TEMP/boot-base-out" --product boot-base-aarch64
-          ls -la "$RUNNER_TEMP/boot-base-out"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: uml-boot-base-aarch64
-          path: ${{ runner.temp }}/boot-base-out/uml-boot-base-aarch64.cpio.gz
-          if-no-files-found: error
-          retention-days: 30
   build:
-    needs: boot-base
     # Xcode 27 / iOS 26 SDK runner (deployment target is iOS 26.0).
     runs-on: xcode-27
     timeout-minutes: 360
@@ -57,6 +38,8 @@ jobs:
         with:
           name: uml-boot-base-aarch64
           path: .build/rootfs/starter-20261205-boot-base-r1
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: 51023448223
       - name: Sync boot base descriptor to built archive
         run: |
           python3 - <<'PYEOF'
