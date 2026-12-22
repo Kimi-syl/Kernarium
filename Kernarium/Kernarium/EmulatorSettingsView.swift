@@ -139,6 +139,17 @@ struct EmulatorSettingsView: View {
                         in: EmulatorConfiguration.overlaySizeRangeGiB
                     )
                     .accessibilityIdentifier("overlaySizeStepper")
+
+                    Stepper(
+                        "Console font: \(configuration.consoleFontSize) pt",
+                        value: $configuration.consoleFontSize,
+                        in: EmulatorConfiguration.consoleFontSizeRange
+                    )
+                    .accessibilityIdentifier("consoleFontSizeStepper")
+
+                    Text("Console font size applies at next launch.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
 
                 // Unlike the rest of the form this applies at once, whatever

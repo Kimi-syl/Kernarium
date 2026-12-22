@@ -105,6 +105,17 @@ struct EmulatorConfiguration: Equatable {
             ))
     }
     static let defaultOverlaySizeGiB = 8
+    static let consoleFontSizeRange = 8...24
+    static let defaultConsoleFontSize = 12
+
+    /// The serial console's font size as stored, for the console's own
+    /// configuration, which is built before any configuration is loaded.
+    static var consoleFontSize: Int {
+        let stored = UserDefaults.standard.integer(forKey: Key.consoleFontSize)
+        return stored == 0
+            ? defaultConsoleFontSize
+            : min(max(stored, consoleFontSizeRange.lowerBound), consoleFontSizeRange.upperBound)
+    }
     static let defaultAndroidDiskSizeGiB = 8
     static let defaultRetinaMode = false
     static let defaultAutoResizeGuest = true
@@ -120,6 +131,7 @@ struct EmulatorConfiguration: Equatable {
     var androidBootMode: AndroidBootMode
     /// Boot the remembered guest at launch instead of showing the boot menu.
     var autoBootLast = false
+    var consoleFontSize = Self.defaultConsoleFontSize
     var gpuBudgetApplicationMiB = defaultGPUBudgetApplicationMiB
     var gpuBudgetEngineMiB = defaultGPUBudgetEngineMiB
     var gpuBudgetHeadroomMiB = defaultGPUBudgetHeadroomMiB
@@ -238,6 +250,7 @@ struct EmulatorConfiguration: Equatable {
             Key.autoResizeGuest, defaultAutoResizeGuest
         )
         let storedAutoBootLast = stored(Key.autoBootLast, false)
+        let storedConsoleFontSize = stored(Key.consoleFontSize, defaultConsoleFontSize)
         let storedAndroidBootMode =
             AndroidBootMode(
                 rawValue: UInt32(
@@ -336,6 +349,10 @@ struct EmulatorConfiguration: Equatable {
             autoResizeGuest: environmentAutoResizeGuest ?? storedAutoResizeGuest,
             androidBootMode: environmentAndroidBootMode ?? storedAndroidBootMode,
             autoBootLast: storedAutoBootLast,
+            consoleFontSize: min(
+                max(storedConsoleFontSize, consoleFontSizeRange.lowerBound),
+                consoleFontSizeRange.upperBound
+            ),
             gpuBudgetApplicationMiB: gpuBudgetApplicationMiB,
             gpuBudgetEngineMiB: gpuBudgetEngineMiB,
             gpuBudgetHeadroomMiB: gpuBudgetHeadroomMiB
@@ -361,6 +378,7 @@ struct EmulatorConfiguration: Equatable {
         defaults.set(autoResizeGuest, forKey: Key.autoResizeGuest)
         defaults.set(androidBootMode.rawValue, forKey: Key.androidBootMode)
         defaults.set(autoBootLast, forKey: Key.autoBootLast)
+        defaults.set(consoleFontSize, forKey: Key.consoleFontSize)
     }
 
     private static func normalizedGuestMemoryMiB(_ value: Int) -> Int {
@@ -410,6 +428,7 @@ struct EmulatorConfiguration: Equatable {
         static let autoResizeGuest = "emulator.autoResizeGuest"
         static let androidBootMode = "emulator.androidBootMode"
         static let autoBootLast = "emulator.autoBootLast"
+        static let consoleFontSize = "emulator.consoleFontSize"
     }
 }
 

@@ -295,6 +295,13 @@ struct BootMenuView: View {
         guard !newName.isEmpty, newName != target.name,
             (newName as NSString).lastPathComponent == newName
         else { return }
+        // The runtime names the image in a UBD kernel argument, which
+        // cannot carry spaces, colons, commas or quotes; such a name
+        // would silently stop being bootable.
+        guard RootfsImage.namesOnKernelCommandLine(newName) else {
+            errorMessage = "Names cannot contain spaces, colons, commas or quotes."
+            return
+        }
         do {
             try FileManager.default.moveItem(
                 at: documents.appendingPathComponent(target.name),

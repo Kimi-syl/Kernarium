@@ -21,7 +21,7 @@ final class SerialConsoleController: ObservableObject {
     /// configuration file of the user's is read, and the guest can neither
     /// copy to the host clipboard through OSC 52; reading it back asks.
     static let terminalConfiguration = TerminalConfiguration { builder in
-        builder.withFontSize(12)
+        builder.withFontSize(Float(EmulatorConfiguration.consoleFontSize))
         builder.withCursorStyle(.block)
         builder.withCursorStyleBlink(true)
         builder.withCustom("clipboard-read", "ask")
@@ -85,7 +85,7 @@ final class SerialConsoleController: ObservableObject {
     }
 
     func makeTerminalView() -> TerminalView {
-        let view = TerminalView(frame: .zero)
+        let view = SerialConsoleTerminalView(frame: .zero)
         attach(view)
         return view
     }
@@ -166,6 +166,190 @@ extension SerialConsoleController: TerminalSurfaceFocusDelegate {
             isFocused = focused
         }
         terminalView?.superview?.setNeedsLayout()
+    }
+}
+
+
+/// The console's own key bar, replacing Ghostty's bundled accessory: the
+/// bundled items cannot name the function and navigation keys, so the bar
+/// is drawn here and presses go through `sendKey`, which encodes them for
+/// the guest's terminal modes (application cursor keys included) and spends
+/// armed sticky Ctrl/Alt exactly as typed input does.
+final class SerialConsoleTerminalView: TerminalView {
+    private lazy var keyBar: SerialConsoleKeyBar = {
+        let bar = SerialConsoleKeyBar(frame: CGRect(x: 0, y: 0, width: 0, height: 48))
+        bar.onKey = { [weak self] key in _ = self?.sendKey(key) }
+        bar.onSticky = { [weak self] modifier in
+            self?.toggleStickyModifier(modifier)
+        }
+        bar.onPaste = { [weak self] in
+            guard let self, let text = UIPasteboard.general.string else { return }
+            _ = paste(text: text)
+        }
+        return bar
+    }()
+
+    override var inputAccessoryView: UIView? { keyBar }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        setStickyModifierChangeHandler { [weak self] in
+            guard let self else { return }
+            keyBar.refreshSticky(
+                ctrl: stickyActivation(for: .ctrl),
+                alt: stickyActivation(for: .alt)
+            )
+        }
+        // Two-finger swipes move the cursor; one finger keeps Ghostty's
+        // scroll and selection. There is no cursor-position API, so a
+        // tap cannot be turned into a cell delta.
+        for (direction, key) in [
+            (UISwipeGestureRecognizer.Direction.left, TerminalKey.arrowLeft),
+            (.right, .arrowRight),
+            (.up, .arrowUp),
+            (.down, .arrowDown),
+        ] {
+            let swipe = UISwipeGestureRecognizer(
+                target: self, action: #selector(handleCursorSwipe(_:))
+            )
+            swipe.direction = direction
+            swipe.numberOfTouchesRequired = 2
+            swipe.accessibilityLabel = "Cursor swipe \(direction)"
+            addGestureRecognizer(swipe)
+            cursorSwipeKeys[ObjectIdentifier(swipe)] = key
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private var cursorSwipeKeys: [ObjectIdentifier: TerminalKey] = [:]
+
+    @objc private func handleCursorSwipe(_ swipe: UISwipeGestureRecognizer) {
+        if let key = cursorSwipeKeys[ObjectIdentifier(swipe)] {
+            _ = sendKey(key)
+        }
+    }
+}
+
+/// A horizontally scrolling row of terminal keys: Esc, Tab, sticky Ctrl
+/// and Alt, arrows, Home/End/PgUp/PgDn, F1-F12, common symbols, paste.
+final class SerialConsoleKeyBar: UIView {
+    var onKey: ((TerminalKey) -> Void)?
+    var onSticky: ((TerminalPublicStickyModifier) -> Void)?
+    var onPaste: (() -> Void)?
+
+    private var ctrlButton: UIButton?
+    private var altButton: UIButton?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        autoresizingMask = .flexibleWidth
+        backgroundColor = .secondarySystemBackground
+        let scroll = UIScrollView()
+        scroll.showsHorizontalScrollIndicator = false
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(scroll)
+        let stack = UIStackView()
+        stack.axis = .horizontal
+        stack.spacing = 6
+        stack.alignment = .center
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        scroll.addSubview(stack)
+        NSLayoutConstraint.activate([
+            scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor, constant: -8),
+            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor),
+            stack.heightAnchor.constraint(equalTo: scroll.frameLayoutGuide.heightAnchor),
+        ])
+        for item in Self.items {
+            stack.addArrangedSubview(makeButton(item))
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private enum Item {
+        case key(String, TerminalKey, label: String)
+        case sticky(String, TerminalPublicStickyModifier, label: String)
+        case paste
+    }
+
+    private static let items: [Item] = [
+        .key("Esc", .escape, label: "Escape"),
+        .key("Tab", .tab, label: "Tab"),
+        .sticky("Ctrl", .ctrl, label: "Control"),
+        .sticky("Alt", .alt, label: "Option"),
+        .key("\u{2190}", .arrowLeft, label: "Left Arrow"),
+        .key("\u{2191}", .arrowUp, label: "Up Arrow"),
+        .key("\u{2193}", .arrowDown, label: "Down Arrow"),
+        .key("\u{2192}", .arrowRight, label: "Right Arrow"),
+        .key("Home", .home, label: "Home"),
+        .key("End", .end, label: "End"),
+        .key("PgUp", .pageUp, label: "Page Up"),
+        .key("PgDn", .pageDown, label: "Page Down"),
+        .key("F1", .f1, label: "F1"),
+        .key("F2", .f2, label: "F2"),
+        .key("F3", .f3, label: "F3"),
+        .key("F4", .f4, label: "F4"),
+        .key("F5", .f5, label: "F5"),
+        .key("F6", .f6, label: "F6"),
+        .key("F7", .f7, label: "F7"),
+        .key("F8", .f8, label: "F8"),
+        .key("F9", .f9, label: "F9"),
+        .key("F10", .f10, label: "F10"),
+        .key("F11", .f11, label: "F11"),
+        .key("F12", .f12, label: "F12"),
+        .paste,
+    ]
+
+    private func makeButton(_ item: Item) -> UIButton {
+        var configuration = UIButton.Configuration.gray()
+        configuration.cornerStyle = .capsule
+        configuration.contentInsets = NSDirectionalEdgeInsets(
+            top: 6, leading: 12, bottom: 6, trailing: 12
+        )
+        let button = UIButton(configuration: configuration)
+        button.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
+        switch item {
+        case let .key(title, key, label):
+            button.setTitle(title, for: .normal)
+            button.accessibilityLabel = label
+            button.addAction(UIAction { [weak self] _ in self?.onKey?(key) }, for: .touchUpInside)
+        case let .sticky(title, modifier, label):
+            button.setTitle(title, for: .normal)
+            button.accessibilityLabel = label
+            button.addAction(UIAction { [weak self] _ in self?.onSticky?(modifier) }, for: .touchUpInside)
+            if modifier == .ctrl { ctrlButton = button } else { altButton = button }
+        case .paste:
+            button.setTitle("Paste", for: .normal)
+            button.accessibilityLabel = "Paste"
+            button.addAction(UIAction { [weak self] _ in self?.onPaste?() }, for: .touchUpInside)
+        }
+        return button
+    }
+
+    func refreshSticky(
+        ctrl: TerminalPublicStickyActivation,
+        alt: TerminalPublicStickyActivation
+    ) {
+        for (button, activation) in [(ctrlButton, ctrl), (altButton, alt)] {
+            guard let button else { continue }
+            button.configuration?.baseBackgroundColor =
+                activation == .inactive ? nil : .systemBlue
+            button.configuration?.baseForegroundColor =
+                activation == .inactive ? nil : .white
+        }
     }
 }
 
