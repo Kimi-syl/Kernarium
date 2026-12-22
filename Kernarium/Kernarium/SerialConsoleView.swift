@@ -19,13 +19,13 @@ final class SerialConsoleController: ObservableObject {
 
     /// The terminal configuration belongs to the application. No Ghostty
     /// configuration file of the user's is read, and the guest can neither
-    /// read nor write the host clipboard through OSC 52.
+    /// copy to the host clipboard through OSC 52; reading it back asks.
     static let terminalConfiguration = TerminalConfiguration { builder in
         builder.withFontSize(12)
         builder.withCursorStyle(.block)
         builder.withCursorStyleBlink(true)
-        builder.withCustom("clipboard-read", "deny")
-        builder.withCustom("clipboard-write", "deny")
+        builder.withCustom("clipboard-read", "ask")
+        builder.withCustom("clipboard-write", "allow")
         // Ghostty's 50 MB default keeps about 49,000 lines of a full-screen
         // iPad console, and history stays uncompressed while output streams.
         // 10 MB still keeps about 9,300 such lines, and more on a narrower

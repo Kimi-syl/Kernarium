@@ -169,8 +169,8 @@ struct SerialConsoleTests {
             Issue.record("unexpected source \(terminal.currentConfigSource)")
             return
         }
-        #expect(terminal.renderedConfig.contains("clipboard-read = deny"))
-        #expect(terminal.renderedConfig.contains("clipboard-write = deny"))
+        #expect(terminal.renderedConfig.contains("clipboard-read = ask"))
+        #expect(terminal.renderedConfig.contains("clipboard-write = allow"))
         #expect(terminal.renderedConfig.contains("scrollback-limit-bytes = 10000000"))
     }
 

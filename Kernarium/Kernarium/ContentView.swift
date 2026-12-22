@@ -49,7 +49,10 @@ struct ContentView: View {
                 .allowsHitTesting(guestViewMode == .serialConsole)
                 .accessibilityHidden(guestViewMode != .serialConsole)
 
-                if let refusal = launcher.memoryRefusal {
+                if let missing = launcher.missingRootfs {
+                    MissingRootfsNotice(filename: missing)
+                        .padding()
+                } else if let refusal = launcher.memoryRefusal {
                     MemoryRefusalNotice(
                         reason: refusal,
                         sizesOffered: EmulatorConfiguration
@@ -416,6 +419,36 @@ private struct GuestEndedNotice: View {
         )
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("guestEndedNotice")
+    }
+}
+
+/// Shown over the guest views when the selected root filesystem is not in
+/// Documents, as on a first launch before any image has been added. Nothing
+/// started; adding an image and relaunching is what starts it.
+private struct MissingRootfsNotice: View {
+    let filename: String
+
+    var body: some View {
+        GuestNoticeCard(
+            systemName: "externaldrive.badge.exclamationmark",
+            title: "No boot image yet",
+            message: MissingRootfsText.message(filename: filename),
+            messageStyle: .primary
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("missingRootfsNotice")
+    }
+}
+
+/// What the notice for a missing root filesystem says: which file is
+/// missing, and how to give Kernarium one.
+enum MissingRootfsText {
+    static func message(filename: String) -> String {
+        "Kernarium is set to boot \(filename), but that file is not in "
+            + "its Documents folder. Copy an .ext4, .erofs or .squashfs "
+            + "image into Documents with the Files app, or convert an ISO, "
+            + "qcow2 or raw image in Settings \u{203A} Storage, select it "
+            + "as the root filesystem, and relaunch Kernarium."
     }
 }
 
@@ -886,6 +919,9 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
     /// Set when the memory this launch states is a size the runtime refuses
     /// (`MemoryRefusal`): nothing started, and a relaunch is what starts it.
     @Published private(set) var memoryRefusal: String?
+    /// Set when the selected root filesystem is not in Documents: nothing
+    /// started, and adding an image and relaunching is what starts it.
+    @Published private(set) var missingRootfs: String?
     private var restartIndicator = GuestRestartIndicator()
     /// The name the running guest's own settings are stored under.
     private(set) var runningGuestName: String?
@@ -994,9 +1030,15 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
             return
         }
         guard let selection = RootfsImage.selection(named: rootfsFilename) else {
-            print("Kernarium: Documents/\(rootfsFilename) is missing")
+            // Every layout of the guest view asks to start while the run is
+            // idle, so a missing image is said, and published, once.
+            if missingRootfs == nil {
+                print("Kernarium: Documents/\(rootfsFilename) is missing")
+                missingRootfs = rootfsFilename
+            }
             return
         }
+        if missingRootfs != nil { missingRootfs = nil }
         // The runtime refuses a size this host does not admit; the settings
         // never offer one, so this says why rather than end on its bare result.
         guard
