@@ -102,6 +102,12 @@ struct BootMenuView: View {
                         }
                     }
                 }
+                Section("Docker image") {
+                    DockerPullView { filename in
+                        reload()
+                        setActive(filename)
+                    }
+                }
                 Section {
                     Toggle("Boot last guest automatically", isOn: $autoBootLast)
                         .accessibilityIdentifier("bootMenuAutoBootToggle")
@@ -273,7 +279,7 @@ struct BootMenuView: View {
     /// extension, so `gz`/`xz` stand for the double-extension archive
     /// guests; generic data stays, as before, for oddly named images.
     private static var importableTypes: [UTType] {
-        var types: [UTType] = [.data, .item, .diskImage]
+        var types: [UTType] = [.data, .item, .diskImage, .folder]
         let extensions = [
             "ext4", "erofs", "squashfs", "tar", "gz", "xz",
             GuestBundle.pathExtension,
@@ -407,6 +413,34 @@ struct BootMenuView: View {
     private func importFiles(_ urls: [URL]) {
         for url in urls {
             let scoped = url.startAccessingSecurityScopedResource()
+            var isDirectory: ObjCBool = false
+            let isFolder =
+                FileManager.default.fileExists(
+                    atPath: url.path, isDirectory: &isDirectory)
+                && isDirectory.boolValue
+            // A folder holding a rootfs converts to a .tar guest; a
+            // .kern bundle is a directory too, but copies as itself.
+            if isFolder,
+                url.pathExtension.lowercased() != GuestBundle.pathExtension
+            {
+                let documents = documents
+                Task { @MainActor in
+                    defer {
+                        if scoped {
+                            url.stopAccessingSecurityScopedResource()
+                        }
+                    }
+                    do {
+                        _ = try await ImageConverter.convert(
+                            source: url, documents: documents
+                        ) { _, _ in }
+                        reload()
+                    } catch {
+                        errorMessage = error.localizedDescription
+                    }
+                }
+                continue
+            }
             defer {
                 if scoped { url.stopAccessingSecurityScopedResource() }
             }

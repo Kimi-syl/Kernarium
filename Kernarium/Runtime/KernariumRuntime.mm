@@ -3073,11 +3073,12 @@ int runtimeRun(
 #endif
         const PublishNetworkCounts publishedCounts {network};
         auto networkCallbacks = network.callbacks();
-#if KERNARIUM_RUNTIME_ANDROID_GUEST
+        /* Every flavour: a clean power-off must hand the guest back or
+         * the next run in this process (a boot-menu switch) is refused
+         * as spent. Gating this on image boots left ordinary Linux
+         * rootfs guests unreleased, so switching always bounced back
+         * to the boot menu. */
         constexpr bool releaseOnPowerOff = true;
-#else
-        const bool releaseOnPowerOff = request.image.has_value();
-#endif
         const auto destroy = &uml_emulator_destroy;
         std::unique_ptr<uml_emulator, decltype(destroy)> emulator {nullptr, destroy};
         int result = 0;
@@ -3281,27 +3282,35 @@ int runtimeRun(
                 const FootprintReporter footprintReporter;
                 result = kernarium::restart::run(guest);
             }
-        }
-        // Android and image boots can run again after a clean power-off.
-        // Linux guests surface the halt as -3 (UNSUPPORTED), not 0;
-        // without releasing, the next run returns -3 immediately and
-        // the boot menu loops back to "Guest shut down".
-        if (releaseOnPowerOff && (result == 0 || result == -3)) {
-            uml_emulator_run_end end {.struct_size = sizeof(end)};
-            // Linux halt may not report POWER_OFF kind; try release
-            // anyway, it fails harmlessly if guest not releasable.
-            (void)uml_emulator_get_run_end(emulator.get(), &end);
-            {
-                result = uml_emulator_release_guest(emulator.get());
+            /* The restart loop only stops the boot's services between
+             * restarts; on a final power-off they still borrow guest
+             * RAM, which blocks the hand-back. Stop them explicitly,
+             * while the guest and GPU service are still alive. */
+            guest.stopBoot();
+            guest.resetLink();
+            // Linux guests surface the halt as -3 (UNSUPPORTED), not 0;
+            // without releasing, the next run returns -3 immediately
+            // and the boot menu loops back to "Guest shut down".
+            if (releaseOnPowerOff && (result == 0 || result == -3)) {
+                int released = uml_emulator_release_guest(emulator.get());
                 for (unsigned attempt = 0;
-                     result == -UML_EMULATOR_RUNTIME_ERROR &&
+                     released == -UML_EMULATOR_RUNTIME_ERROR &&
                      attempt < 50; ++attempt) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-                    result = uml_emulator_release_guest(emulator.get());
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(200));
+                    released = uml_emulator_release_guest(emulator.get());
                 }
-                if (result != 0)
+                if (released != 0) {
                     std::fprintf(stderr,
-                        "Kernarium: clean shutdown could not release the guest: %d\n", result);
+                        "Kernarium: clean shutdown could not release "
+                        "the guest: %d\n", released);
+                    /* Distinct from the clean -3 halt, so the app
+                     * reports the failed switch instead of booting
+                     * into an immediate spent-guest refusal. */
+                    result = -UML_EMULATOR_RUNTIME_ERROR;
+                } else {
+                    result = 0;
+                }
             }
         }
         std::printf("Kernarium: guest exited with status %d\n", result);

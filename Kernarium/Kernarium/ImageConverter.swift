@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import Compression
+import Darwin
 import Foundation
 
 /// One-click conversion of a user-picked image into a rootfs image Kernarium
@@ -12,7 +13,9 @@ import Foundation
 /// `.tar.gz`, `.tar.xz`) and `docker save` archives are validated by
 /// `TarRootfs` and copied verbatim as `.tar[.gz|.xz]` /
 /// `.docker.tar[.gz|.xz]` guests for the guest `/init` to unpack (the
-/// sandbox cannot preserve owners/modes); xz/gzip-wrapped disk images
+/// sandbox cannot preserve owners/modes); a picked folder holding a
+/// rootfs tree is stream-packed into a ustar `.tar` guest the same
+/// way; xz/gzip-wrapped disk images
 /// (`.raw.xz`, `.iso.gz`, …) are decompressed to a temp file and then
 /// converted as the image inside. Everything streams in chunks; images
 /// are gigabytes and are never loaded whole, and every conversion
@@ -77,6 +80,14 @@ enum ImageConverter {
         baseOverride: String? = nil,
         depth: Int = 0
     ) throws -> String {
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(
+            atPath: source.path, isDirectory: &isDirectory),
+            isDirectory.boolValue
+        {
+            return try convertFolder(
+                source: source, documents: documents, progress: progress)
+        }
         let reader = try Reader(url: source)
         let base = baseOverride ?? baseName(for: source)
         progress(0.02, "Reading image…")
@@ -151,6 +162,402 @@ enum ImageConverter {
                 + "an .erofs/.ext4/.squashfs rootfs, a tar rootfs "
                 + "(.tar/.tar.gz/.tar.xz), a docker save archive, or an "
                 + "xz/gzip-wrapped disk image.")
+    }
+
+    // MARK: - Folder rootfs
+
+    /// Packs a picked folder holding a rootfs tree into a ustar
+    /// `.tar` guest in Documents, streamed entry by entry. Modes
+    /// (setuid included), symlinks, directories, fifos, device nodes
+    /// and hardlinks survive; owners do not — every entry is written
+    /// as root, because a tree picked through the sandbox is owned
+    /// by the app user and would otherwise unpack unbootable. The
+    /// guest `/init` unpacks the result like any tar rootfs.
+    private static func convertFolder(
+        source: URL,
+        documents: URL,
+        progress: @escaping @Sendable (Double, String) -> Void
+    ) throws -> String {
+        progress(0.02, "Reading folder…")
+        let root = try resolveFolderRoot(source)
+        let entries = try collectFolderEntries(root: root)
+        let totalBytes = entries.reduce(UInt64(0)) { $0 + $1.size }
+        // File data plus a header (and any pax header) per entry.
+        let overhead = UInt64(entries.count) * 2048 + 10240
+        try ensureFreeSpace(
+            needed: totalBytes > UInt64.max - overhead
+                ? UInt64.max : totalBytes + overhead,
+            in: documents)
+        let filename = uniqueFilename(
+            base: sanitizedBaseName(source.lastPathComponent),
+            extension: "tar", in: documents)
+        let destination = documents.appendingPathComponent(filename)
+        guard
+            FileManager.default.createFile(
+                atPath: destination.path, contents: nil)
+        else {
+            throw ConversionError.unreadable(
+                "cannot create \(filename) in Documents.")
+        }
+        do {
+            let out = try FileHandle(forWritingTo: destination)
+            defer { try? out.close() }
+            var written: UInt64 = 0
+            func write(_ data: Data) throws {
+                try out.write(contentsOf: data)
+                written += UInt64(data.count)
+            }
+            var doneBytes: UInt64 = 0
+            for (index, entry) in entries.enumerated() {
+                try write(tarEntryHeaders(entry))
+                if entry.typeFlag == 0x30 {  // regular file
+                    let input: FileHandle
+                    do {
+                        input = try FileHandle(
+                            forReadingFrom: URL(
+                                fileURLWithPath: entry.sourcePath))
+                    } catch {
+                        throw ConversionError.unreadable(
+                            "\(entry.name): "
+                                + error.localizedDescription)
+                    }
+                    var remaining = entry.size
+                    while remaining > 0 {
+                        let chunk =
+                            try input.read(
+                                upToCount: Int(
+                                    min(UInt64(4 << 20), remaining)))
+                            ?? Data()
+                        if chunk.isEmpty {
+                            // Shrank since the scan: pad to the size
+                            // the header already promised.
+                            try write(Data(count: Int(remaining)))
+                            doneBytes += remaining
+                            remaining = 0
+                            break
+                        }
+                        try write(chunk)
+                        remaining -= UInt64(chunk.count)
+                        doneBytes += UInt64(chunk.count)
+                        progress(
+                            0.05 + 0.94 * Double(doneBytes)
+                                / Double(max(totalBytes, 1)),
+                            "Packing \(filename)…")
+                    }
+                    try? input.close()
+                    let padding = (512 - entry.size % 512) % 512
+                    if padding > 0 {
+                        try write(Data(count: Int(padding)))
+                    }
+                }
+                if totalBytes == 0 {
+                    progress(
+                        0.05 + 0.94 * Double(index + 1)
+                            / Double(max(entries.count, 1)),
+                        "Packing \(filename)…")
+                }
+            }
+            // End-of-archive blocks, padded to a 10240-byte record.
+            let tail = 10240 - Int(written % 10240)
+            try write(Data(count: max(tail, 1024)))
+            try out.synchronize()
+        } catch {
+            try? FileManager.default.removeItem(at: destination)
+            throw error
+        }
+        progress(1, "Done")
+        return filename
+    }
+
+    /// The rootfs tree inside a picked folder: the folder itself, its
+    /// `rootfs/` subdirectory (the LXC layout), or its single
+    /// subdirectory that holds a rootfs.
+    private static func resolveFolderRoot(_ source: URL) throws -> URL {
+        if isRootfsDirectory(source) {
+            return source
+        }
+        let nested = source.appendingPathComponent(
+            "rootfs", isDirectory: true)
+        if isRootfsDirectory(nested) {
+            return nested
+        }
+        let children: [URL]
+        do {
+            children = try FileManager.default.contentsOfDirectory(
+                at: source, includingPropertiesForKeys: [.isDirectoryKey])
+        } catch {
+            throw ConversionError.unreadable(
+                "cannot list the picked folder: "
+                    + error.localizedDescription)
+        }
+        let candidates = children.filter {
+            (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?
+                .isDirectory == true && isRootfsDirectory($0)
+        }
+        if candidates.count == 1 {
+            return candidates[0]
+        }
+        if candidates.count > 1 {
+            let names = candidates.map(\.lastPathComponent).sorted()
+                .joined(separator: ", ")
+            throw ConversionError.noRootFilesystem(
+                "the folder contains several possible root filesystems "
+                    + "(\(names)); pick the one to boot directly.")
+        }
+        throw ConversionError.noRootFilesystem(
+            "the picked folder has no sbin/init or bin/sh, and neither "
+                + "does a rootfs/ folder or any single subfolder in it, "
+                + "so it is not a Linux root filesystem folder.")
+    }
+
+    /// True when `url` holds an init candidate. `lstat`, not
+    /// existence, so a dangling absolute symlink (`sbin/init` ->
+    /// `/usr/lib/systemd/systemd`) still counts.
+    private static func isRootfsDirectory(_ url: URL) -> Bool {
+        TarRootfs.initCandidates.contains { candidate in
+            var info = stat()
+            let path = url.appendingPathComponent(candidate).path
+            return lstat(path, &info) == 0
+                && info.st_mode & S_IFMT != S_IFDIR
+        }
+    }
+
+    private struct FolderEntry {
+        /// Archive path; directories carry a trailing slash.
+        var name: String
+        var sourcePath: String
+        var mode: UInt32
+        /// Regular-file bytes; zero for every other type, hardlinks
+        /// included.
+        var size: UInt64
+        var mtime: Int64
+        var typeFlag: UInt8
+        var linkName: String
+        var deviceMajor: UInt32
+        var deviceMinor: UInt32
+    }
+
+    private static func collectFolderEntries(
+        root: URL
+    ) throws -> [FolderEntry] {
+        var entries: [FolderEntry] = []
+        var hardlinks: [String: String] = [:]
+        try collectFolder(
+            directory: root.path, prefix: "", depth: 0,
+            entries: &entries, hardlinks: &hardlinks)
+        return entries
+    }
+
+    private static func collectFolder(
+        directory: String,
+        prefix: String,
+        depth: Int,
+        entries: inout [FolderEntry],
+        hardlinks: inout [String: String]
+    ) throws {
+        guard depth <= 128 else {
+            throw ConversionError.unsupported(
+                "a folder nested deeper than 128 levels (\(prefix)).")
+        }
+        let names: [String]
+        do {
+            names = try FileManager.default
+                .contentsOfDirectory(atPath: directory).sorted()
+        } catch {
+            throw ConversionError.unreadable(
+                "cannot list \(prefix.isEmpty ? "the picked folder" : prefix): "
+                    + error.localizedDescription)
+        }
+        for name in names {
+            let path =
+                directory.hasSuffix("/")
+                ? directory + name : directory + "/" + name
+            let relative = prefix.isEmpty ? name : prefix + "/" + name
+            var info = stat()
+            guard lstat(path, &info) == 0 else {
+                throw ConversionError.unreadable(
+                    "\(relative): \(String(cString: strerror(errno)))")
+            }
+            func entry(
+                _ entryName: String, size: UInt64, typeFlag: UInt8,
+                linkName: String = "", deviceMajor: UInt32 = 0,
+                deviceMinor: UInt32 = 0
+            ) -> FolderEntry {
+                FolderEntry(
+                    name: entryName, sourcePath: path,
+                    mode: UInt32(info.st_mode) & 0o7777, size: size,
+                    mtime: Int64(info.st_mtimespec.tv_sec),
+                    typeFlag: typeFlag, linkName: linkName,
+                    deviceMajor: deviceMajor, deviceMinor: deviceMinor)
+            }
+            switch info.st_mode & S_IFMT {
+            case S_IFDIR:
+                entries.append(
+                    entry(relative + "/", size: 0, typeFlag: 0x35))
+                try collectFolder(
+                    directory: path, prefix: relative, depth: depth + 1,
+                    entries: &entries, hardlinks: &hardlinks)
+            case S_IFREG:
+                if info.st_nlink > 1 {
+                    let key = "\(info.st_dev):\(info.st_ino)"
+                    if let first = hardlinks[key] {
+                        entries.append(
+                            entry(
+                                relative, size: 0, typeFlag: 0x31,
+                                linkName: first))
+                        continue
+                    }
+                    hardlinks[key] = relative
+                }
+                entries.append(
+                    entry(
+                        relative,
+                        size: UInt64(max(info.st_size, 0)),
+                        typeFlag: 0x30))
+            case S_IFLNK:
+                entries.append(
+                    entry(
+                        relative, size: 0, typeFlag: 0x32,
+                        linkName: try symlinkTarget(
+                            path: path, relative: relative)))
+            case S_IFIFO:
+                entries.append(entry(relative, size: 0, typeFlag: 0x36))
+            case S_IFCHR, S_IFBLK:
+                entries.append(
+                    entry(
+                        relative, size: 0,
+                        typeFlag: info.st_mode & S_IFMT == S_IFCHR
+                            ? 0x33 : 0x34,
+                        deviceMajor: UInt32((info.st_rdev >> 24) & 0xFF),
+                        deviceMinor: UInt32(info.st_rdev & 0xFF_FFFF)))
+            default:
+                // Sockets and anything else cannot be archived.
+                continue
+            }
+        }
+    }
+
+    private static func symlinkTarget(
+        path: String, relative: String
+    ) throws -> String {
+        var buffer = [CChar](repeating: 0, count: 4096)
+        let count = readlink(path, &buffer, buffer.count)
+        guard count >= 0 else {
+            throw ConversionError.unreadable(
+                "\(relative): \(String(cString: strerror(errno)))")
+        }
+        guard count < buffer.count else {
+            throw ConversionError.unsupported(
+                "the symlink target of \(relative) is too long.")
+        }
+        return String(
+            decoding: buffer.prefix(count).map { UInt8(bitPattern: $0) },
+            as: UTF8.self)
+    }
+
+    /// The ustar header for `entry`, preceded by a pax extended
+    /// header when the path, link target, size or mtime does not fit
+    /// the fixed ustar fields.
+    private static func tarEntryHeaders(_ entry: FolderEntry) -> Data {
+        let maxOctal: UInt64 = 0o777_7777_7777
+        var records: [(String, String)] = []
+        if entry.name.utf8.count > 100 {
+            records.append(("path", entry.name))
+        }
+        if entry.linkName.utf8.count > 100 {
+            records.append(("linkpath", entry.linkName))
+        }
+        if entry.size > maxOctal {
+            records.append(("size", "\(entry.size)"))
+        }
+        if entry.mtime < 0 || UInt64(entry.mtime) > maxOctal {
+            records.append(("mtime", "\(entry.mtime)"))
+        }
+        let header = tarHeaderBlock(
+            name: entry.name, mode: entry.mode, size: entry.size,
+            mtime: entry.mtime, typeFlag: entry.typeFlag,
+            linkName: entry.linkName, deviceMajor: entry.deviceMajor,
+            deviceMinor: entry.deviceMinor)
+        guard !records.isEmpty else { return header }
+        var pax = Data()
+        for (key, value) in records {
+            pax.append(paxRecord(key: key, value: value))
+        }
+        var result = tarHeaderBlock(
+            name: String(
+                decoding: entry.name.utf8.prefix(100), as: UTF8.self),
+            mode: 0o644, size: UInt64(pax.count), mtime: entry.mtime,
+            typeFlag: 0x78, linkName: "", deviceMajor: 0, deviceMinor: 0)
+        result.append(pax)
+        let padding = (512 - pax.count % 512) % 512
+        if padding > 0 {
+            result.append(Data(count: padding))
+        }
+        result.append(header)
+        return result
+    }
+
+    /// One pax record, `<len> <key>=<value>\n`, where the length
+    /// counts its own digits.
+    private static func paxRecord(key: String, value: String) -> Data {
+        let body = " \(key)=\(value)\n"
+        var length = body.utf8.count + 1
+        while String(length).count + body.utf8.count != length {
+            length = String(length).count + body.utf8.count
+        }
+        return Data("\(length)\(body)".utf8)
+    }
+
+    private static func tarHeaderBlock(
+        name: String,
+        mode: UInt32,
+        size: UInt64,
+        mtime: Int64,
+        typeFlag: UInt8,
+        linkName: String,
+        deviceMajor: UInt32,
+        deviceMinor: UInt32
+    ) -> Data {
+        let maxOctal: UInt64 = 0o777_7777_7777
+        var block = [UInt8](repeating: 0, count: 512)
+        func putString(_ string: String, at offset: Int, width: Int) {
+            for (index, byte) in string.utf8.prefix(width).enumerated() {
+                block[offset + index] = byte
+            }
+        }
+        func putOctal(_ value: UInt64, at offset: Int, width: Int) {
+            var digits = String(value, radix: 8)
+            if digits.count > width - 1 {
+                digits = String(digits.suffix(width - 1))
+            }
+            let padded =
+                String(repeating: "0", count: width - 1 - digits.count)
+                + digits
+            putString(padded, at: offset, width: width - 1)
+        }
+        putString(name, at: 0, width: 100)
+        putOctal(UInt64(mode), at: 100, width: 8)
+        putOctal(0, at: 108, width: 8)  // uid: root, see convertFolder
+        putOctal(0, at: 116, width: 8)  // gid
+        putOctal(min(size, maxOctal), at: 124, width: 12)
+        putOctal(
+            mtime < 0 ? 0 : min(UInt64(mtime), maxOctal),
+            at: 136, width: 12)
+        for index in 148..<156 {
+            block[index] = 0x20
+        }
+        block[156] = typeFlag
+        putString(linkName, at: 157, width: 100)
+        putString("ustar", at: 257, width: 6)
+        putString("00", at: 263, width: 2)
+        putString("root", at: 265, width: 32)
+        putString("root", at: 297, width: 32)
+        putOctal(UInt64(deviceMajor), at: 329, width: 8)
+        putOctal(UInt64(deviceMinor), at: 337, width: 8)
+        let checksum = block.reduce(0) { $0 + Int($1) }
+        putOctal(UInt64(checksum), at: 148, width: 7)
+        block[155] = 0x20
+        return Data(block)
     }
 
     // MARK: - Tar rootfs / docker archives

@@ -211,6 +211,11 @@ enum TarRootfs {
         var unpackedBytes: UInt64 = 0
         var whiteoutCount = 0
         var initPath: String?
+        // Init candidates under one top-level directory, e.g. an LXC
+        // image tarball wrapping the tree in `rootfs/` beside a
+        // `metadata.yaml`. The guest hoists that directory on unpack.
+        var prefixedInitPath: String?
+        var prefixedInitPrefixes: Set<String> = []
         var sawOCILayout = false
 
         while let entry = try reader.nextEntry() {
@@ -239,6 +244,15 @@ enum TarRootfs {
             }
             if initCandidates.contains(path), !entry.isDirectory {
                 initPath = path
+            } else if !entry.isDirectory,
+                let slash = path.firstIndex(of: "/"),
+                initCandidates.contains(
+                    String(path[path.index(after: slash)...]))
+            {
+                prefixedInitPrefixes.insert(String(path[..<slash]))
+                if prefixedInitPath == nil {
+                    prefixedInitPath = path
+                }
             }
             try reader.skipEntryData()
         }
@@ -252,6 +266,11 @@ enum TarRootfs {
                 outerEntries: outerEntries, stagingBytes: unpackedBytes,
                 progress: progress)
         }
+        // A wrapped tree is bootable only when every init candidate
+        // shares the one top-level prefix the guest will hoist.
+        if initPath == nil, prefixedInitPrefixes.count == 1 {
+            initPath = prefixedInitPath
+        }
         if sawOCILayout, initPath == nil {
             throw TarError.unsupported(
                 "this is an OCI image layout, not a docker save archive. "
@@ -259,6 +278,12 @@ enum TarRootfs {
                     + "--format docker-archive`) and pick that file.")
         }
         guard let initPath else {
+            if prefixedInitPrefixes.count > 1 {
+                throw TarError.noInit(
+                    "the tar wraps several possible root filesystems "
+                        + "(\(prefixedInitPrefixes.sorted().joined(separator: ", "))); "
+                        + "pick an archive holding a single one.")
+            }
             throw TarError.noInit(
                 "the tar has no /sbin/init, systemd or /bin/sh, so it "
                     + "is not a bootable root filesystem.")

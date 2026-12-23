@@ -1123,7 +1123,10 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
     /// Chooses the guest to boot from the boot menu: it becomes the
     /// remembered guest, and the next layout starts it.
     func approveBoot(filename: String) {
-        guard RootfsImage.validatedFilename(filename) != nil else { return }
+        guard RootfsImage.validatedFilename(filename) != nil else {
+            switchRefusal = "\(filename) is not a bootable guest name."
+            return
+        }
         if let loadedFlavor,
             let selection = RootfsImage.selection(named: filename),
             selection.flavor != loadedFlavor
@@ -1257,6 +1260,9 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
                 ) == 0
         else {
             print("Kernarium: cannot load the runtime")
+            switchRefusal =
+                "The runtime for \(rootfsFilename) could not load. "
+                + "Relaunch Kernarium to boot it."
             bootMenuVisible = true
             return
         }
@@ -1282,10 +1288,20 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         let boot: PreparedBoot
         switch selection {
         case let .image(rootfs, _):
-            guard let prepared = prepareImageBoot(rootfs: rootfs) else { return }
+            guard let prepared = prepareImageBoot(rootfs: rootfs) else {
+                switchRefusal =
+                    "Could not prepare \(rootfsFilename) (overlay disk). "
+                    + "Check free space and try again."
+                bootMenuVisible = true
+                return
+            }
             boot = prepared
         case let .bundle(bundle):
-            guard let prepared = prepareBundleBoot(bundle: bundle) else { return }
+            guard let prepared = prepareBundleBoot(bundle: bundle) else {
+                switchRefusal = "\(rootfsFilename) is not writable."
+                bootMenuVisible = true
+                return
+            }
             boot = prepared
         }
         // The budget the runtime will give the host GPU is evaluated before
@@ -1453,6 +1469,7 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
                 // process may start another run.
                 phase = .idle
                 stopRequested = false
+                bootMenuVisible = false
                 approveBoot(filename: pending)
             } else {
                 switchRefusal =

@@ -263,6 +263,20 @@ struct EmulatorSettingsView: View {
                         .accessibilityIdentifier("conversionProgress")
                     }
 
+                    DockerPullView(documents: documentsDirectory) { filename in
+                        var available = RootfsImage.availableFilenames(
+                            in: documentsDirectory
+                        )
+                        if !available.contains(filename) {
+                            available.append(filename)
+                            available.sort {
+                                $0.localizedStandardCompare($1) == .orderedAscending
+                            }
+                        }
+                        rootfsFilenames = available
+                        configuration.rootfsFilename = filename
+                    }
+
                     Text(
                         "EROFS, ext4 and squashfs images, .tar, .tar.gz and "
                             + ".tar.xz rootfs archives, .docker.tar, "
@@ -347,7 +361,7 @@ struct EmulatorSettingsView: View {
     /// Everything the converter accepts; unknown extensions fall back to
     /// generic data so raw images with odd names can still be picked.
     private static var convertibleTypes: [UTType] {
-        var types: [UTType] = [.data, .item, .diskImage]
+        var types: [UTType] = [.data, .item, .diskImage, .folder]
         for ext in ["iso", "qcow2", "qcow", "raw", "img", "ext4", "erofs", "squashfs", "tar", "xz", "gz"] {
             if let type = UTType(filenameExtension: ext) {
                 types.append(type)

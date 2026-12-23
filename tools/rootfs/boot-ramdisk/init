@@ -576,6 +576,78 @@ fixup_container_rootfs() {
 	fi
 }
 
+# A tree that can be the guest root. The usr variants matter here,
+# against the ramdisk root, when sbin or bin is an absolute symlink
+# into usr: sbin/init then dangles even though the tree is complete,
+# and resolves once the tree is the new root.
+tree_has_init() {
+	exists_in_tree "$1/sbin/init" || exists_in_tree "$1/bin/sh" ||
+		exists_in_tree "$1/usr/sbin/init" ||
+		exists_in_tree "$1/usr/bin/sh" ||
+		exists_in_tree "$1/usr/lib/systemd/systemd" ||
+		exists_in_tree "$1/lib/systemd/systemd"
+}
+
+# Merge directory $1 into directory $2 and remove $1, moving entries
+# (dotfiles included) so modes, owners, symlinks and hardlinks are
+# the unpacked ones and no second copy needs disk room. A name both
+# sides hold as a real directory merges recursively; any other
+# collision keeps the moved entry.
+hoist_directory() {
+	local entry name
+	for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+		exists_in_tree "$entry" || continue
+		name=${entry##*/}
+		if ! exists_in_tree "$2/$name"; then
+			mv "$entry" "$2/$name" || return 1
+		elif [ -d "$entry" ] && [ ! -L "$entry" ] &&
+			[ -d "$2/$name" ] && [ ! -L "$2/$name" ]; then
+			hoist_directory "$entry" "$2/$name" || return 1
+		else
+			rm -rf "$2/$name" || return 1
+			mv "$entry" "$2/$name" || return 1
+		fi
+	done
+	rmdir "$1"
+}
+
+# Some archives wrap the tree in one top-level directory: an LXC
+# image tarball holds rootfs/ beside metadata.yaml (and templates/).
+# When the unpacked upper layer has no init of its own but rootfs/
+# does -- or exactly one other top-level directory does, the single
+# prefix the converter accepted -- hoist that directory to the upper
+# root and drop the wrapper metadata beside it. No candidate, or
+# several, leaves the tree for the init check below to refuse.
+hoist_wrapped_rootfs() {
+	local candidate= entry count=0 had_metadata=0
+	tree_has_init /state/upper && return 0
+	if [ -d /state/upper/rootfs ] && [ ! -L /state/upper/rootfs ] &&
+		tree_has_init /state/upper/rootfs; then
+		candidate=rootfs
+	else
+		for entry in /state/upper/*; do
+			[ -d "$entry" ] && [ ! -L "$entry" ] || continue
+			tree_has_init "$entry" || continue
+			count=$((count + 1))
+			candidate=${entry##*/}
+		done
+		[ "$count" -eq 1 ] || return 0
+	fi
+	echo "UML_BOOT_TAR_HOIST:$candidate"
+	for entry in metadata.yaml metadata.yml; do
+		if exists_in_tree "/state/upper/$entry"; then
+			had_metadata=1
+			rm -rf "/state/upper/$entry" || return 1
+		fi
+	done
+	if [ "$candidate" = rootfs ] && [ "$had_metadata" = 1 ] &&
+		[ -d /state/upper/templates ] &&
+		[ ! -L /state/upper/templates ]; then
+		rm -rf /state/upper/templates || return 1
+	fi
+	hoist_directory "/state/upper/$candidate" /state/upper
+}
+
 # First boot of a tar or docker root: unpack the archive on the root
 # device into the overlay upper layer, fix the container rootfs up,
 # and only then write the marker, beside the upper layer where the
@@ -597,9 +669,7 @@ unpack_archive_rootfs() {
 	if [ -f "$marker" ]; then
 		read -r existing <"$marker" || existing=
 	fi
-	if [ "$existing" = "$identity" ] &&
-		{ exists_in_tree /state/upper/sbin/init ||
-			exists_in_tree /state/upper/bin/sh; }; then
+	if [ "$existing" = "$identity" ] && tree_has_init /state/upper; then
 		rm -f "$in_progress"
 		echo "UML_BOOT_TAR_CACHED:$identity"
 		return 0
@@ -619,8 +689,9 @@ unpack_archive_rootfs() {
 		;;
 	docker) unpack_docker_rootfs ;;
 	esac
-	exists_in_tree /state/upper/sbin/init ||
-		exists_in_tree /state/upper/bin/sh ||
+	hoist_wrapped_rootfs ||
+		fail "cannot hoist the wrapped rootfs in the unpacked archive"
+	tree_has_init /state/upper ||
 		fail "the unpacked rootfs has neither /sbin/init nor /bin/sh"
 	fixup_container_rootfs /state/upper
 	printf '%s\n' "$identity" >"$marker" ||
