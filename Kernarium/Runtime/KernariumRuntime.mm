@@ -3288,10 +3288,10 @@ int runtimeRun(
         // the boot menu loops back to "Guest shut down".
         if (releaseOnPowerOff && (result == 0 || result == -3)) {
             uml_emulator_run_end end {.struct_size = sizeof(end)};
-            if (uml_emulator_get_run_end(emulator.get(), &end) != UML_EMULATOR_OK ||
-                end.kind != UML_EMULATOR_RUN_END_POWER_OFF) {
-                result = -UML_EMULATOR_RUNTIME_ERROR;
-            } else {
+            // Linux halt may not report POWER_OFF kind; try release
+            // anyway, it fails harmlessly if guest not releasable.
+            (void)uml_emulator_get_run_end(emulator.get(), &end);
+            {
                 result = uml_emulator_release_guest(emulator.get());
                 for (unsigned attempt = 0;
                      result == -UML_EMULATOR_RUNTIME_ERROR &&
