@@ -255,7 +255,7 @@ final class SerialConsoleTerminalView: TerminalView {
         )
         flick.maximumNumberOfTouches = 1
         flick.cancelsTouchesInView = false
-        flick.delegate = self
+        flick.delegate = flickDelegate
         flick.accessibilityLabel = "Cursor flick"
         addGestureRecognizer(flick)
     }
@@ -266,6 +266,7 @@ final class SerialConsoleTerminalView: TerminalView {
     }
 
     private var cursorSwipeKeys: [ObjectIdentifier: TerminalKey] = [:]
+    private let flickDelegate = FlickGestureDelegate()
 
     @objc private func handleCursorSwipe(_ swipe: UISwipeGestureRecognizer) {
         if let key = cursorSwipeKeys[ObjectIdentifier(swipe)] {
@@ -298,10 +299,14 @@ final class SerialConsoleTerminalView: TerminalView {
     }
 }
 
-extension SerialConsoleTerminalView: UIGestureRecognizerDelegate {
-    /// The flick classifier must never steal Ghostty's scroll,
-    /// selection, or pinch-zoom: everything recognizes together and
-    /// the flick only judges the gesture once it has ended.
+/// The flick classifier must never steal Ghostty's scroll,
+/// selection, or pinch-zoom: everything recognizes together and
+/// the flick only judges the gesture once it has ended. A separate
+/// delegate object because TerminalView already conforms to
+/// UIGestureRecognizerDelegate with a non-open method.
+private final class FlickGestureDelegate: NSObject,
+    UIGestureRecognizerDelegate
+{
     func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
