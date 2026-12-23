@@ -759,4 +759,9 @@ echo "UML_BOOT_SWITCH_ROOT:$entry"
 # encode as the terminal expects (htop F10 on Alpine).
 TERM=xterm-256color
 export TERM
+# Images with their own vt100 getty (Alpine) override TERM in inittab;
+# rewrite it in the overlay upper so F-keys work. Best effort only.
+if [ -f /newroot/etc/inittab ] && [ ! -L /newroot/etc/inittab ]; then
+	sed -i 's/vt100/xterm-256color/g' /newroot/etc/inittab 2>/dev/null || true
+fi
 exec switch_root /newroot "$entry"
