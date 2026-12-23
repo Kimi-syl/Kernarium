@@ -1553,7 +1553,9 @@ final class DecompressingTarSource: TarByteSource {
                 // address is never nil; dst_ptr is non-optional.
                 active.dst_ptr = dst.baseAddress!
                 active.dst_size = dst.count
-                active.src_ptr = src.baseAddress
+                // src_ptr is non-optional; empty input points at dst
+                // with src_size 0, so nothing is read from it.
+                active.src_ptr = src.baseAddress ?? UnsafePointer(dst.baseAddress!)
                 active.src_size = src.count
                 status = compression_stream_process(&active, 0)
             }
