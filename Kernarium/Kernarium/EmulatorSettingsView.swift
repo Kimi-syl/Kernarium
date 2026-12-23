@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 struct EmulatorSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var microphone = MicrophoneSetting.shared
+    @AppStorage("console.gestureSensitivity") private var gestureSensitivity = 500.0
 
     @State private var configuration: EmulatorConfiguration
     @State private var backgroundMode: BackgroundMode
@@ -150,6 +151,24 @@ struct EmulatorSettingsView: View {
                     Text("Console font size applies at next launch.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+
+                    VStack(alignment: .leading) {
+                        Text(
+                            "Gesture sensitivity: \(Int(gestureSensitivity)) pt/s"
+                        )
+                        Slider(
+                            value: $gestureSensitivity,
+                            in: 200...1000,
+                            step: 50
+                        )
+                        .accessibilityIdentifier("gestureSensitivitySlider")
+                        Text(
+                            "Lower is more sensitive: a slower flick "
+                                + "moves the cursor. Higher favours scrolling."
+                        )
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    }
                 }
 
                 // Unlike the rest of the form this applies at once, whatever
