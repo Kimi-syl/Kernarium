@@ -1436,7 +1436,7 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         restartIndicator.runEnded()
         restarting = false
         phase = .ended(result: result)
-        if pendingSwitchFilename == nil, result == 0 || result == -3 {
+        if pendingSwitchFilename == nil && (result == 0 || result == -3) {
             // Clean shutdown: go straight to boot menu, no notice.
             phase = .idle
             stopRequested = false
