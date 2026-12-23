@@ -282,7 +282,7 @@ final class SerialConsoleTerminalView: TerminalView {
         let translation = pan.translation(in: self)
         let speed = hypot(velocity.x, velocity.y)
         let distance = hypot(translation.x, translation.y)
-        guard speed > 350, distance > 20, distance < 300 else { return }
+        guard speed > 500, distance > 20, distance < 300 else { return }
         let horizontal = abs(translation.x) > abs(translation.y) * 1.5
         let vertical = abs(translation.y) > abs(translation.x) * 1.5
         let key: TerminalKey?
