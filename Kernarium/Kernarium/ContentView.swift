@@ -1452,7 +1452,7 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
                 approveBoot(filename: pending)
             } else {
                 switchRefusal =
-                    "The guest did not power off cleanly, so Kernarium "
+                    The guest did not power off cleanly (result \(result)), so Kernarium "
                     + "cannot switch in this process. Relaunch to boot "
                     + "\(pending)."
             }
