@@ -153,25 +153,36 @@ final class Interrupter {
         if !connected {
             // The calls that throw exist from iOS 27; before it the plain ones
             // are the only ones.
+#if compiler(>=6.4)
             if #available(iOS 27.0, *) {
                 try engine.connectNode(player, to: engine.mainMixerNode, format: silence.format)
             } else {
+#endif
+
                 engine.connect(player, to: engine.mainMixerNode, format: silence.format)
+#if compiler(>=6.4)
             }
+#endif
             connected = true
         }
         if !engine.isRunning { try engine.start() }
         player.stop()
         player.scheduleBuffer(silence, at: nil, options: .loops)
+#if compiler(>=6.4)
         if #available(iOS 27.0, *) {
             try player.playAudio()
         } else {
+#endif
+
             player.play()
             // Before iOS 27 `play` reports nothing, and it returns with the
             // player stopped when the engine stopped since it started. A
             // takeover that is not playing is not a takeover.
             guard player.isPlaying else { throw PlayerError.notPlaying }
+#if compiler(>=6.4)
         }
+#endif
+
         MPNowPlayingInfoCenter.default().playbackState = .playing
     }
 
