@@ -1549,7 +1549,9 @@ final class DecompressingTarSource: TarByteSource {
         var status: compression_status = COMPRESSION_STATUS_OK
         destination.withUnsafeMutableBufferPointer { dst in
             input.withUnsafeBufferPointer { src in
-                active.dst_ptr = dst.baseAddress
+                // destination is a fixed non-empty buffer, so its base
+                // address is never nil; dst_ptr is non-optional.
+                active.dst_ptr = dst.baseAddress!
                 active.dst_size = dst.count
                 active.src_ptr = src.baseAddress
                 active.src_size = src.count

@@ -72,19 +72,24 @@ struct BootMenuView: View {
     private let documents = RootfsImage.documentsDirectory
     private let defaults = UserDefaults.standard
 
+    private static var emptyGuestsMessage: String {
+        let formats = [
+            ".ext4, .erofs or .squashfs image",
+            ".tar, .tar.gz or .tar.xz rootfs",
+            ".docker.tar, .docker.tar.gz or .docker.tar.xz archive",
+            ".\(GuestBundle.pathExtension) bundle",
+        ]
+        return "No guest images yet. Import a "
+            + formats.joined(separator: ", a ") + "."
+    }
+
     var body: some View {
         NavigationStack {
             List {
                 Section("Guests") {
                     if entries.filter(\.isBootable).isEmpty {
-                        Text(
-                            "No guest images yet. Import an .ext4, .erofs or "
-                                + ".squashfs image, a .tar, .tar.gz or .tar.xz "
-                                + "rootfs, a .docker.tar, .docker.tar.gz or "
-                                + ".docker.tar.xz archive, or a "
-                                + ".\(GuestBundle.pathExtension) bundle."
-                        )
-                        .foregroundStyle(.secondary)
+                        Text(Self.emptyGuestsMessage)
+                            .foregroundStyle(.secondary)
                     }
                     ForEach(entries.filter(\.isBootable)) { entry in
                         row(entry)
@@ -418,5 +423,109 @@ struct BootMenuView: View {
             }
         }
         reload()
+    }
+}
+
+/// Per-guest memory, disk size and auto-boot, edited from the boot menu.
+/// Values start from the guest's stored settings or the global ones, and
+/// saving stores them for this guest alone.
+private struct GuestSettingsSheet: View {
+    let entry: BootMenuEntry
+    let defaults: UserDefaults
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var memoryMiB: Int
+    @State private var diskGiB: Int
+    @State private var autoBoot: Bool
+
+    private let maximumMemoryMiB: Int
+
+    init(entry: BootMenuEntry, defaults: UserDefaults) {
+        self.entry = entry
+        self.defaults = defaults
+        let global = EmulatorConfiguration.load(defaults: defaults)
+        let stored = GuestSettings.load(filename: entry.name, defaults: defaults)
+        maximumMemoryMiB = max(
+            EmulatorConfiguration.guestMemoryRangeMiB.lowerBound,
+            global.maximumGuestMemoryMiB(vCPUCount: global.vCPUCount)
+        )
+        _memoryMiB = State(
+            initialValue: min(
+                stored.guestMemoryMiB ?? global.guestMemoryMiB, maximumMemoryMiB
+            )
+        )
+        _diskGiB = State(
+            initialValue: entry.kind == .bundle
+                ? stored.androidDiskSizeGiB ?? global.androidDiskSizeGiB
+                : stored.overlaySizeGiB ?? global.overlaySizeGiB
+        )
+        _autoBoot = State(initialValue: stored.autoBoot)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(entry.name) {
+                    Stepper(
+                        "Guest RAM: \(memoryMiB) MiB",
+                        value: $memoryMiB,
+                        in: EmulatorConfiguration.guestMemoryRangeMiB
+                            .lowerBound...maximumMemoryMiB,
+                        step: EmulatorConfiguration.guestMemoryStepMiB
+                    )
+                    diskStepper
+                    Toggle("Boot automatically at launch", isOn: $autoBoot)
+                    Text(
+                        "Applies to this guest alone, from its next boot. "
+                            + "Disk sizes only ever grow."
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .navigationTitle("Guest settings")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { save() }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var diskStepper: some View {
+        if entry.kind == .bundle {
+            Stepper(
+                "Android data disk: \(diskGiB) GiB",
+                value: $diskGiB,
+                in: EmulatorConfiguration.androidDiskSizeRangeGiB
+            )
+        } else {
+            Stepper(
+                "Overlay disk: \(diskGiB) GiB",
+                value: $diskGiB,
+                in: EmulatorConfiguration.overlaySizeRangeGiB
+            )
+        }
+    }
+
+    private func save() {
+        var settings = GuestSettings.load(filename: entry.name, defaults: defaults)
+        settings.guestMemoryMiB = memoryMiB
+        if entry.kind == .bundle {
+            settings.androidDiskSizeGiB = diskGiB
+        } else {
+            settings.overlaySizeGiB = diskGiB
+        }
+        settings.save(filename: entry.name, defaults: defaults)
+        if autoBoot {
+            GuestSettings.setAutoBoot(filename: entry.name, defaults: defaults)
+        } else if settings.autoBoot {
+            GuestSettings.setAutoBoot(filename: nil, defaults: defaults)
+        }
+        dismiss()
     }
 }
