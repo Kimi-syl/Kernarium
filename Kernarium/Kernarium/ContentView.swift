@@ -441,7 +441,7 @@ struct GuestRunEnd: Equatable {
             return "Kernarium stopped booting it. Relaunch Kernarium to try " + "again."
         }
         return shutDown
-            ? relaunch
+            ? "Choose a guest from the boot menu to start again."
             : "The runtime returned \(result). \(relaunch)"
     }
 
@@ -1243,10 +1243,14 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         if startShortage != nil { startShortage = nil }
         runningGuestName = rootfsFilename
         runningGuestIsAndroid = selection.flavor == .android
+        // The loader latches one flavour per process; selecting the
+        // same flavour again after a clean power-off fails, which
+        // sent the boot menu in a loop. Only select on first boot.
         guard
-            kernarium_runtime_loader_select(
-                selection.flavor.rawValue
-            ) == 0
+            loadedFlavor == selection.flavor
+                || kernarium_runtime_loader_select(
+                    selection.flavor.rawValue
+                ) == 0
         else {
             print("Kernarium: cannot load the runtime")
             bootMenuVisible = true
