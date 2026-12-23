@@ -23,7 +23,7 @@ concurrency:
 jobs:
   build:
     # Xcode 27 / iOS 26 SDK runner (deployment target is iOS 26.0).
-    runs-on: xcode-27
+    runs-on: macos-latest
     timeout-minutes: 360
     env:
       # Keep every build input under the workspace so paths are stable.
