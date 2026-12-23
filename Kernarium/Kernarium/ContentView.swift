@@ -734,6 +734,10 @@ enum GuestSpecialKey: RawRepresentable, CaseIterable, Identifiable {
     func press() {
         kernarium_runtime_loader_send_key(code, 1)
         kernarium_runtime_loader_send_key(code, 0)
+        if self == .power {
+            // Alpine/busybox has no acpid and ignores the power key.
+            SerialConsoleController.sendToGuest(Data("\npoweroff\n".utf8))
+        }
     }
 
     var systemName: String {
