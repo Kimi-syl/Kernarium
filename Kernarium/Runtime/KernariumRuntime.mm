@@ -3295,8 +3295,8 @@ int runtimeRun(
                 result = uml_emulator_release_guest(emulator.get());
                 for (unsigned attempt = 0;
                      result == -UML_EMULATOR_RUNTIME_ERROR &&
-                     attempt < uml::emulator::restart_run_retries; ++attempt) {
-                    std::this_thread::sleep_for(uml::emulator::restart_run_retry_delay);
+                     attempt < 50; ++attempt) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
                     result = uml_emulator_release_guest(emulator.get());
                 }
                 if (result != 0)
