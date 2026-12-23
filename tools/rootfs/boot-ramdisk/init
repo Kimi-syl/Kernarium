@@ -23,6 +23,7 @@ upper=tmpfs
 upper_device=
 grow=0
 entry=/sbin/init
+term=xterm-256color
 
 read_parameters() {
 	[ -f /boot.env ] || return 0
@@ -41,6 +42,7 @@ read_parameters() {
 		UML_BOOT_UPPER_DEVICE) upper_device=$value ;;
 		UML_BOOT_GROW) grow=$value ;;
 		UML_BOOT_ENTRY) entry=$value ;;
+		UML_BOOT_TERM) term=$value ;;
 		*) fail "unknown /boot.env parameter: ${line%%=*}" ;;
 		esac
 	done </boot.env
@@ -67,6 +69,7 @@ read_parameters() {
 	esac
 	case "$grow" in 0 | 1) ;; *) fail "UML_BOOT_GROW must be 0 or 1" ;; esac
 	case "$entry" in /*) ;; *) fail "UML_BOOT_ENTRY must be absolute: $entry" ;; esac
+	case "$term" in xterm-256color | xterm | screen-256color | linux | vt100) ;; *) fail "unsupported terminal type: $term" ;; esac
 	if [ "$grow" = 1 ] && [ "$upper" != none ]; then
 		fail "UML_BOOT_GROW needs UML_BOOT_UPPER=none"
 	fi
@@ -458,8 +461,8 @@ fixup_container_rootfs() {
 		fi
 		if [ -n "$agetty" ] &&
 			mkdir -p "$r/etc/systemd/system/serial-getty@ttyS0.service.d"; then
-			printf '[Service]\nExecStart=\nExecStart=-%s --autologin root -L %%I 115200 xterm-256color\n' \
-				"$agetty" \
+			printf '[Service]\nExecStart=\nExecStart=-%s --autologin root -L %%I 115200 %s\n' \
+				"$agetty" "$term" \
 				>"$r/etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf" ||
 				echo "UML_BOOT_FIXUP_WARN:serial-getty-autologin"
 		fi
@@ -475,16 +478,16 @@ fixup_container_rootfs() {
 			fi
 		done
 		if [ -n "$getty" ] && exists_in_tree "$r/bin/sh"; then
-			printf 'ttyS0::respawn:%s -L -n -l /bin/sh ttyS0 115200 xterm-256color\n' \
-				"$getty" >>"$r/etc/inittab" ||
+			printf 'ttyS0::respawn:%s -L -n -l /bin/sh ttyS0 115200 %s\n' \
+				"$getty" "$term" >>"$r/etc/inittab" ||
 				echo "UML_BOOT_FIXUP_WARN:inittab-getty"
 		elif [ -n "$agetty" ]; then
-			printf 'ttyS0::respawn:%s --autologin root -L ttyS0 115200 xterm-256color\n' \
-				"$agetty" >>"$r/etc/inittab" ||
+			printf 'ttyS0::respawn:%s --autologin root -L ttyS0 115200 %s\n' \
+				"$agetty" "$term" >>"$r/etc/inittab" ||
 				echo "UML_BOOT_FIXUP_WARN:inittab-agetty"
 		elif [ -n "$getty" ]; then
-			printf 'ttyS0::respawn:%s -L ttyS0 115200 xterm-256color\n' \
-				"$getty" >>"$r/etc/inittab" ||
+			printf 'ttyS0::respawn:%s -L ttyS0 115200 %s\n' \
+				"$getty" "$term" >>"$r/etc/inittab" ||
 				echo "UML_BOOT_FIXUP_WARN:inittab-getty"
 		fi
 	fi
@@ -757,11 +760,11 @@ echo "UML_BOOT_SWITCH_ROOT:$entry"
 # writes say so; images with their own vt100 getty inherit this TERM
 # where their init passes the environment through, so function keys
 # encode as the terminal expects (htop F10 on Alpine).
-TERM=xterm-256color
+TERM=$term
 export TERM
 # Images with their own vt100 getty (Alpine) override TERM in inittab;
 # rewrite it in the overlay upper so F-keys work. Best effort only.
 if [ -f /newroot/etc/inittab ] && [ ! -L /newroot/etc/inittab ]; then
-	sed -i 's/vt100/xterm-256color/g' /newroot/etc/inittab 2>/dev/null || true
+	sed -i "s/vt100/$term/g; s/xterm-256color/$term/g" /newroot/etc/inittab 2>/dev/null || true
 fi
 exec switch_root /newroot "$entry"

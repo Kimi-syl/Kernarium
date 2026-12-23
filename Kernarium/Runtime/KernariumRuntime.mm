@@ -1640,6 +1640,13 @@ std::string bootParameters(
         "\nUML_BOOT_UPPER=ext4\n"
         "UML_BOOT_UPPER_DEVICE=/dev/ubdb\n"
         "UML_BOOT_ENTRY=/sbin/init\n");
+    NSString* term = [[NSUserDefaults standardUserDefaults]
+        stringForKey:@"console.terminalType"];
+    if (term == nil || term.length == 0)
+        term = @"xterm-256color";
+    parameters.append("UML_BOOT_TERM=");
+    parameters.append(term.UTF8String);
+    parameters.append("\n");
     return parameters;
 }
 

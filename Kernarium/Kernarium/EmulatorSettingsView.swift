@@ -9,6 +9,7 @@ struct EmulatorSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var microphone = MicrophoneSetting.shared
     @AppStorage("console.gestureSensitivity") private var gestureSensitivity = 500.0
+    @AppStorage("console.terminalType") private var terminalType = "xterm-256color"
 
     @State private var configuration: EmulatorConfiguration
     @State private var backgroundMode: BackgroundMode
@@ -151,6 +152,15 @@ struct EmulatorSettingsView: View {
                     Text("Console font size applies at next launch.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+
+                    Picker("Terminal type", selection: $terminalType) {
+                        Text("xterm-256color").tag("xterm-256color")
+                        Text("xterm").tag("xterm")
+                        Text("screen-256color").tag("screen-256color")
+                        Text("linux").tag("linux")
+                        Text("vt100").tag("vt100")
+                    }
+                    .accessibilityIdentifier("terminalTypePicker")
 
                     VStack(alignment: .leading) {
                         Text(
