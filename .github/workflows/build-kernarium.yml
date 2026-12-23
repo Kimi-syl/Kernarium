@@ -17,7 +17,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: build-kernarium
+  group: build-kernarium-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:
