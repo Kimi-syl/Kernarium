@@ -3283,7 +3283,10 @@ int runtimeRun(
             }
         }
         // Android and image boots can run again after a clean power-off.
-        if (releaseOnPowerOff && result == 0) {
+        // Linux guests surface the halt as -3 (UNSUPPORTED), not 0;
+        // without releasing, the next run returns -3 immediately and
+        // the boot menu loops back to "Guest shut down".
+        if (releaseOnPowerOff && (result == 0 || result == -3)) {
             uml_emulator_run_end end {.struct_size = sizeof(end)};
             if (uml_emulator_get_run_end(emulator.get(), &end) != UML_EMULATOR_OK ||
                 end.kind != UML_EMULATOR_RUN_END_POWER_OFF) {
