@@ -1567,7 +1567,7 @@ private:
 			end.kind = UML_EMULATOR_RUN_END_POWER_OFF;
 		}
 		restartable_ = end.kind == UML_EMULATOR_RUN_END_RESTART;
-		power_off_pending_ = end.kind == UML_EMULATOR_RUN_END_POWER_OFF &&
+		power_off_pending_ = end.kind != UML_EMULATOR_RUN_END_RESTART &&
 			::uml::runtime::process_guest_spent();
 		using ::uml::runtime::SessionEnd;
 		::uml::runtime::end_session_record(
