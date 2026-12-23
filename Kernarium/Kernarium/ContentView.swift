@@ -72,7 +72,7 @@ struct ContentView: View {
                             requested: launcher.stopRequested,
                             memoryMiB: launcher.runMemoryMiB
                         ),
-                        showBootMenu: result == 0
+                        showBootMenu: result == 0 || result == -3
                             ? { launcher.showBootMenuAfterEnd() } : nil
                     )
                     .padding()
@@ -397,7 +397,11 @@ struct GuestRunEnd: Equatable {
     /// The guest memory the run asked for, in MiB, where it is known.
     var memoryMiB: Int?
 
-    private var shutDown: Bool { result == 0 || requested }
+    /// -3 is a clean guest power-off on Linux guests: systemd reaches
+    /// "Powering off" and the kernel halts, but the runtime surfaces
+    /// the halt as -3 rather than 0 (device-verified switching
+    /// Fedora to Alpine). Treat it as shut down, not an error.
+    private var shutDown: Bool { result == 0 || result == -3 || requested }
 
     /// Whether the settings offer a size below the run's, so that choosing a
     /// smaller one can be done. A size not known is taken to be above them.
@@ -1163,6 +1167,10 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         }
         pendingSwitchFilename = filename
         GuestSpecialKey.power.press()
+        // Serial-console guests (Alpine/busybox init, no acpid) ignore
+        // the power key entirely, so also ask the shell directly.
+        // GUI guests with no shell on ttyS0 simply never read it.
+        SerialConsoleController.sendToGuest(Data("\npoweroff\n".utf8))
     }
 
     /// After a manual clean power-off, offers the boot menu again; picking
@@ -1426,8 +1434,9 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         phase = .ended(result: result)
         if let pending = pendingSwitchFilename {
             pendingSwitchFilename = nil
-            if result == 0 {
-                // Clean power-off: the process may start another run.
+            if result == 0 || result == -3 {
+                // Clean power-off (-3 is the Linux halt status): the
+                // process may start another run.
                 phase = .idle
                 stopRequested = false
                 approveBoot(filename: pending)

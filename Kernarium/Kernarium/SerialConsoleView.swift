@@ -227,32 +227,37 @@ final class SerialConsoleTerminalView: TerminalView {
                 alt: stickyActivation(for: .alt)
             )
         }
-        // One-finger swipes move the cursor (two-finger also works).
-        // Two-finger-only proved too hard to land and kept resizing
-        // the terminal instead. A swipe is a quick flick; slow drags
-        // still scroll/select via Ghostty's own recognizers, which
-        // are made to wait for the swipes to fail (see
-        // wireCursorSwipePrecedence). There is no cursor-position
-        // API, so a tap cannot be turned into a cell delta.
-        for touches in [1, 2] {
-            for (direction, key) in [
-                (UISwipeGestureRecognizer.Direction.left, TerminalKey.arrowLeft),
-                (.right, .arrowRight),
-                (.up, .arrowUp),
-                (.down, .arrowDown),
-            ] {
-                let swipe = UISwipeGestureRecognizer(
-                    target: self, action: #selector(handleCursorSwipe(_:))
-                )
-                swipe.direction = direction
-                swipe.numberOfTouchesRequired = touches
-                swipe.accessibilityLabel =
-                    "Cursor swipe \(direction) \(touches) finger"
-                addGestureRecognizer(swipe)
-                cursorSwipeKeys[ObjectIdentifier(swipe)] = key
-                cursorSwipes.append(swipe)
-            }
+        // Two-finger swipes move the cursor. One finger is a pan
+        // classifier instead of a swipe recognizer: a swipe plus
+        // require(toFail:) made Ghostty's scroll/zoom wait and feel
+        // stuck. The pan recognizes simultaneously with Ghostty's
+        // own recognizers and never cancels touches, so slow drags
+        // scroll and pinch zooms immediately; only a fast, short,
+        // mostly straight flick on release also sends an arrow.
+        for (direction, key) in [
+            (UISwipeGestureRecognizer.Direction.left, TerminalKey.arrowLeft),
+            (.right, .arrowRight),
+            (.up, .arrowUp),
+            (.down, .arrowDown),
+        ] {
+            let swipe = UISwipeGestureRecognizer(
+                target: self, action: #selector(handleCursorSwipe(_:))
+            )
+            swipe.direction = direction
+            swipe.numberOfTouchesRequired = 2
+            swipe.accessibilityLabel =
+                "Cursor swipe \(direction) 2 finger"
+            addGestureRecognizer(swipe)
+            cursorSwipeKeys[ObjectIdentifier(swipe)] = key
         }
+        let flick = UIPanGestureRecognizer(
+            target: self, action: #selector(handleCursorFlick(_:))
+        )
+        flick.maximumNumberOfTouches = 1
+        flick.cancelsTouchesInView = false
+        flick.delegate = self
+        flick.accessibilityLabel = "Cursor flick"
+        addGestureRecognizer(flick)
     }
 
     @available(*, unavailable)
@@ -261,39 +266,47 @@ final class SerialConsoleTerminalView: TerminalView {
     }
 
     private var cursorSwipeKeys: [ObjectIdentifier: TerminalKey] = [:]
-    private var cursorSwipes: [UISwipeGestureRecognizer] = []
-    private var wiredRecognizers: Set<ObjectIdentifier> = []
-
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        wireCursorSwipePrecedence()
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        wireCursorSwipePrecedence()
-    }
-
-    /// Ghostty's scroll/selection pans must not steal a cursor flick:
-    /// they wait until the one-finger swipes have failed, which a slow
-    /// drag settles quickly. Recognizers Ghostty adds later are wired
-    /// on the next layout.
-    private func wireCursorSwipePrecedence() {
-        for recognizer in gestureRecognizers ?? []
-        where !(recognizer is UISwipeGestureRecognizer) {
-            let id = ObjectIdentifier(recognizer)
-            guard !wiredRecognizers.contains(id) else { continue }
-            wiredRecognizers.insert(id)
-            for swipe in cursorSwipes where swipe.numberOfTouchesRequired == 1 {
-                recognizer.require(toFail: swipe)
-            }
-        }
-    }
 
     @objc private func handleCursorSwipe(_ swipe: UISwipeGestureRecognizer) {
         if let key = cursorSwipeKeys[ObjectIdentifier(swipe)] {
             _ = sendKey(key)
         }
+    }
+
+    /// A fast, short, mostly straight one-finger flick is an arrow;
+    /// anything slower or longer was a scroll and sends nothing.
+    @objc private func handleCursorFlick(_ pan: UIPanGestureRecognizer) {
+        guard pan.state == .ended else { return }
+        let velocity = pan.velocity(in: self)
+        let translation = pan.translation(in: self)
+        let speed = hypot(velocity.x, velocity.y)
+        let distance = hypot(translation.x, translation.y)
+        guard speed > 900, distance > 30, distance < 180 else { return }
+        let horizontal = abs(translation.x) > abs(translation.y) * 2
+        let vertical = abs(translation.y) > abs(translation.x) * 2
+        let key: TerminalKey?
+        if horizontal {
+            key = translation.x > 0 ? .arrowRight : .arrowLeft
+        } else if vertical {
+            key = translation.y > 0 ? .arrowDown : .arrowUp
+        } else {
+            key = nil
+        }
+        if let key {
+            _ = sendKey(key)
+        }
+    }
+}
+
+extension SerialConsoleTerminalView: UIGestureRecognizerDelegate {
+    /// The flick classifier must never steal Ghostty's scroll,
+    /// selection, or pinch-zoom: everything recognizes together and
+    /// the flick only judges the gesture once it has ended.
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
     }
 }
 

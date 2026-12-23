@@ -458,7 +458,7 @@ fixup_container_rootfs() {
 		fi
 		if [ -n "$agetty" ] &&
 			mkdir -p "$r/etc/systemd/system/serial-getty@ttyS0.service.d"; then
-			printf '[Service]\nExecStart=\nExecStart=-%s --autologin root -L %%I 115200 vt100\n' \
+			printf '[Service]\nExecStart=\nExecStart=-%s --autologin root -L %%I 115200 xterm-256color\n' \
 				"$agetty" \
 				>"$r/etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf" ||
 				echo "UML_BOOT_FIXUP_WARN:serial-getty-autologin"
@@ -475,15 +475,15 @@ fixup_container_rootfs() {
 			fi
 		done
 		if [ -n "$getty" ] && exists_in_tree "$r/bin/sh"; then
-			printf 'ttyS0::respawn:%s -L -n -l /bin/sh ttyS0 115200 vt100\n' \
+			printf 'ttyS0::respawn:%s -L -n -l /bin/sh ttyS0 115200 xterm-256color\n' \
 				"$getty" >>"$r/etc/inittab" ||
 				echo "UML_BOOT_FIXUP_WARN:inittab-getty"
 		elif [ -n "$agetty" ]; then
-			printf 'ttyS0::respawn:%s --autologin root -L ttyS0 115200 vt100\n' \
+			printf 'ttyS0::respawn:%s --autologin root -L ttyS0 115200 xterm-256color\n' \
 				"$agetty" >>"$r/etc/inittab" ||
 				echo "UML_BOOT_FIXUP_WARN:inittab-agetty"
 		elif [ -n "$getty" ]; then
-			printf 'ttyS0::respawn:%s -L ttyS0 115200 vt100\n' \
+			printf 'ttyS0::respawn:%s -L ttyS0 115200 xterm-256color\n' \
 				"$getty" >>"$r/etc/inittab" ||
 				echo "UML_BOOT_FIXUP_WARN:inittab-getty"
 		fi
@@ -753,4 +753,10 @@ elif [ -x /newroot/usr/local/libexec/kernarium-resize-agent ]; then
 	/newroot/usr/local/libexec/kernarium-resize-agent </dev/null >/dev/null 2>&1 &
 fi
 echo "UML_BOOT_SWITCH_ROOT:$entry"
+# The host console is Ghostty (xterm-256color). Getty lines this init
+# writes say so; images with their own vt100 getty inherit this TERM
+# where their init passes the environment through, so function keys
+# encode as the terminal expects (htop F10 on Alpine).
+TERM=xterm-256color
+export TERM
 exec switch_root /newroot "$entry"
