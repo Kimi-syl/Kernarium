@@ -1014,6 +1014,499 @@ install_power_helper() {
 		true
 }
 
+# A small OpenRC-like service manager for the fallback init below,
+# installed on every boot so cached guests gain it without
+# re-unpacking. The manager itself is overwritten (it is ours);
+# service definitions under /etc/kernarium/services/ are the
+# guest's and are never touched beyond seeding disabled examples.
+# A `service` symlink is added only when the tree carries no real
+# service command of its own (Debian's init-system-helpers one
+# would win, and its init.d scripts work through it already).
+install_service_manager() {
+	mkdir -p /newroot/usr/local/sbin \
+		/newroot/etc/kernarium/services/enabled.d 2>/dev/null || return 0
+	cat >/newroot/usr/local/sbin/kernarium-service <<-'KSVC_EOF' 2>/dev/null || return 0
+		#!/bin/sh
+		# kernarium-service: a small OpenRC-like service manager for a guest
+		# whose fallback init is kernarium-init (no systemd/OpenRC of its
+		# own). Installed by Kernarium on every boot; do not edit, edits are
+		# overwritten. Service definitions live in /etc/kernarium/services/
+		# and survive in the overlay; pid files and logs live in
+		# /run/kernarium-services/ and clear each boot.
+		PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+		export PATH
+
+		conf_dir=${KERNARIUM_SERVICE_CONF_DIR:-/etc/kernarium/services}
+		enabled_dir=$conf_dir/enabled.d
+		run_dir=${KERNARIUM_SERVICE_RUN_DIR:-/run/kernarium-services}
+		initd_dir=${KERNARIUM_SERVICE_INITD_DIR:-/etc/init.d}
+		self=$0
+		case "$self" in
+		/*) ;;
+		*)
+			for dir in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
+				if [ -x "$dir/$self" ]; then
+					self=$dir/$self
+					break
+				fi
+			done
+			case "$self" in /*) ;; *) self=/usr/local/sbin/kernarium-service ;; esac
+			;;
+		esac
+
+		usage() {
+			cat <<'USAGE'
+		usage: service list
+		       service <name> start|stop|restart|status|enable|disable|logs
+		A service is /etc/kernarium/services/<name>.conf, or an existing
+		/etc/init.d/<name> script when no conf exists. enable starts it at
+		boot. Examples: service ssh start, service postgresql status.
+		USAGE
+		}
+
+		die() {
+			echo "service: $*" >&2
+			exit 1
+		}
+
+		valid_name() {
+			case "$1" in
+			'' | .* | */* | *[!A-Za-z0-9_.-]*) return 1 ;;
+			*) return 0 ;;
+			esac
+		}
+
+		conf_file() { echo "$conf_dir/$1.conf"; }
+		pid_file() { echo "$run_dir/$1.pid"; }
+		log_file() { echo "$run_dir/$1.log"; }
+		stop_file() { echo "$run_dir/$1.stopping"; }
+		initd_marker() { echo "$run_dir/$1.initd"; }
+
+		# Load conf fields into svc_* variables. The file is parsed, not
+		# sourced: one key=value per line, # comments. command is a shell
+		# command line run with /bin/sh -c and should stay in the
+		# foreground (sshd -D, postgres, python3 -m http.server).
+		load_conf() {
+			svc_command= svc_user= svc_workdir= svc_env_file=
+			svc_respawn=no svc_depends= svc_description=
+			[ -f "$(conf_file "$1")" ] || return 1
+			while IFS= read -r line || [ -n "$line" ]; do
+				case "$line" in
+				'' | '#'*) continue ;;
+				*=*) ;;
+				*) continue ;;
+				esac
+				key=${line%%=*}
+				value=${line#*=}
+				# Trim surrounding whitespace and one pair of quotes.
+				value=$(printf '%s' "$value" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+				case "$value" in
+				\"*\") value=${value#\"}; value=${value%\"} ;;
+				\'*\') value=${value#\'}; value=${value%\'} ;;
+				esac
+				case "$key" in
+				command) svc_command=$value ;;
+				user) svc_user=$value ;;
+				workdir) svc_workdir=$value ;;
+				env_file) svc_env_file=$value ;;
+				respawn) svc_respawn=$value ;;
+				depends) svc_depends=$value ;;
+				description) svc_description=$value ;;
+				esac
+			done <"$(conf_file "$1")"
+			[ -n "$svc_command" ]
+		}
+
+		has_conf() { [ -f "$(conf_file "$1")" ]; }
+		has_initd() { [ -x "$initd_dir/$1" ]; }
+		is_enabled() { [ -e "$enabled_dir/$1" ] || [ -L "$enabled_dir/$1" ]; }
+
+		# Print the live pid for $1, cleaning a stale pid file. The pid
+		# must still be a process in its own session group we started:
+		# checking /proc/<pid> exists is enough here, since /run clears
+		# each boot and pid reuse inside one boot is the only alias risk.
+		running_pid() {
+			pf=$(pid_file "$1")
+			[ -f "$pf" ] || return 1
+			pid=$(cat "$pf" 2>/dev/null)
+			case "$pid" in
+			'' | *[!0-9]*)
+				rm -f "$pf"
+				return 1
+				;;
+			esac
+			if kill -0 "$pid" 2>/dev/null; then
+				echo "$pid"
+				return 0
+			fi
+			rm -f "$pf" "$(stop_file "$1")"
+			return 1
+		}
+
+		now() { date +%s 2>/dev/null || echo 0; }
+
+		# Run the conf command in the foreground of this shell, honouring
+		# workdir, env_file and user. Used directly (exec) for a plain
+		# service and as a child of the supervisor for respawn=yes.
+		run_command() {
+			load_conf "$1" || die "no command in $(conf_file "$1")"
+			if [ -n "$svc_workdir" ]; then
+				cd "$svc_workdir" || die "$1: cannot cd to $svc_workdir"
+			fi
+			if [ -n "$svc_env_file" ] && [ -f "$svc_env_file" ]; then
+				set -a
+				# shellcheck disable=SC1090
+				. "$svc_env_file"
+				set +a
+			fi
+			if [ -n "$svc_user" ] && [ "$svc_user" != root ]; then
+				if [ -x /usr/bin/su ] || [ -x /bin/su ]; then
+					exec su -s /bin/sh "$svc_user" -c "$svc_command"
+				fi
+				die "$1: user=$svc_user but no su in this image"
+			fi
+			exec /bin/sh -c "$svc_command"
+		}
+
+		# Supervisor for respawn=yes: restart a crashed command with
+		# backoff, at most 5 restarts, then give up and say so in the log.
+		# A stop request (stopping file + TERM to the group) ends it
+		# without restarting. This process is the session leader whose
+		# pid the pid file holds.
+		supervise() {
+			name=$1
+			child=
+			trap 'kill -TERM "$child" 2>/dev/null; exit 0' TERM INT
+			restarts=0
+			backoff=1
+			while :; do
+				[ -e "$(stop_file "$name")" ] && exit 0
+				echo "kernarium-service: starting $name (restart $restarts)"
+				"$self" _run "$name" &
+				child=$!
+				wait "$child"
+				status=$?
+				child=
+				[ -e "$(stop_file "$name")" ] && exit 0
+				restarts=$((restarts + 1))
+				if [ "$restarts" -gt 5 ]; then
+					echo "kernarium-service: $name exited ($status) $restarts times; giving up"
+					rm -f "$(pid_file "$name")"
+					exit 1
+				fi
+				echo "kernarium-service: $name exited ($status); restarting in ${backoff}s"
+				sleep "$backoff"
+				backoff=$((backoff * 2))
+				[ "$backoff" -gt 16 ] && backoff=16
+			done
+		}
+
+		start_conf() {
+			name=$1
+			if pid=$(running_pid "$name"); then
+				echo "$name: already running (pid $pid)"
+				return 0
+			fi
+			load_conf "$name" || die "$name: no command in $(conf_file "$name")"
+			# depends is start order only: start each first, refuse cycles.
+			for dep in $svc_depends; do
+				case " $KSVC_STARTING " in
+				*" $dep "*) die "$name: dependency cycle through $dep" ;;
+				esac
+				KSVC_STARTING="$KSVC_STARTING $name" "$self" "$dep" start ||
+					die "$name: dependency $dep failed to start"
+			done
+			mkdir -p "$run_dir" || die "cannot create $run_dir"
+			rm -f "$(stop_file "$name")"
+			{
+				echo "kernarium-service: $(date 2>/dev/null) starting $name: $svc_command"
+			} >>"$(log_file "$name")"
+			if [ "$svc_respawn" = yes ]; then
+				setsid "$self" _supervise "$name" >>"$(log_file "$name")" 2>&1 </dev/null &
+			else
+				setsid "$self" _run "$name" >>"$(log_file "$name")" 2>&1 </dev/null &
+			fi
+			pid=$!
+			echo "$pid" >"$(pid_file "$name")"
+			# Grace check: a command that dies at once (bad path, port in
+			# use, missing config) is a failed start, not a running one.
+			sleep 1
+			if kill -0 "$pid" 2>/dev/null; then
+				echo "$name: started (pid $pid)"
+				return 0
+			fi
+			rm -f "$(pid_file "$name")"
+			echo "$name: failed to start; last log lines:" >&2
+			tail -n 10 "$(log_file "$name")" >&2 2>/dev/null
+			return 1
+		}
+
+		start_initd() {
+			name=$1
+			mkdir -p "$run_dir" || die "cannot create $run_dir"
+			echo "kernarium-service: $(date 2>/dev/null) $initd_dir/$name start" \
+				>>"$(log_file "$name")"
+			if "$initd_dir/$name" start >>"$(log_file "$name")" 2>&1; then
+				: >"$(initd_marker "$name")"
+				echo "$name: started (via $initd_dir/$name)"
+				return 0
+			fi
+			echo "$name: $initd_dir/$name start failed; last log lines:" >&2
+			tail -n 10 "$(log_file "$name")" >&2 2>/dev/null
+			return 1
+		}
+
+		start_service() {
+			name=$1
+			valid_name "$name" || die "bad service name: $name"
+			if has_conf "$name"; then
+				start_conf "$name"
+			elif has_initd "$name"; then
+				start_initd "$name"
+			else
+				die "$name: no $(conf_file "$name") and no $initd_dir/$name"
+			fi
+		}
+
+		stop_conf() {
+			name=$1
+			if ! pid=$(running_pid "$name"); then
+				echo "$name: not running"
+				return 0
+			fi
+			: >"$(stop_file "$name")"
+			# TERM the whole group: the leader is the service (or its
+			# supervisor) and its children share the group.
+			kill -TERM -"$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
+			waited=0
+			while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 10 ]; do
+				sleep 1
+				waited=$((waited + 1))
+			done
+			if kill -0 "$pid" 2>/dev/null; then
+				echo "$name: still running after 10s; killing"
+				kill -KILL -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null
+				sleep 1
+			fi
+			rm -f "$(pid_file "$name")" "$(stop_file "$name")"
+			echo "$name: stopped"
+		}
+
+		stop_service() {
+			name=$1
+			valid_name "$name" || die "bad service name: $name"
+			if [ -f "$(pid_file "$name")" ] || has_conf "$name"; then
+				stop_conf "$name"
+			elif has_initd "$name"; then
+				if "$initd_dir/$name" stop >>"$(log_file "$name")" 2>&1; then
+					rm -f "$(initd_marker "$name")"
+					echo "$name: stopped (via $initd_dir/$name)"
+				else
+					echo "$name: $initd_dir/$name stop failed" >&2
+					return 1
+				fi
+			else
+				die "$name: no such service"
+			fi
+		}
+
+		status_service() {
+			name=$1
+			valid_name "$name" || die "bad service name: $name"
+			enabled=no
+			is_enabled "$name" && enabled=yes
+			if pid=$(running_pid "$name"); then
+				started=$(stat -c %Y "$(pid_file "$name")" 2>/dev/null || echo 0)
+				up=$(( $(now) - started ))
+				[ "$up" -lt 0 ] && up=0
+				echo "$name: running (pid $pid, up ${up}s, enabled: $enabled)"
+				return 0
+			fi
+			if ! has_conf "$name" && has_initd "$name"; then
+				if "$initd_dir/$name" status >/dev/null 2>&1; then
+					echo "$name: running (via $initd_dir/$name, enabled: $enabled)"
+					return 0
+				fi
+				echo "$name: stopped (via $initd_dir/$name, enabled: $enabled)"
+				return 3
+			fi
+			if has_conf "$name"; then
+				echo "$name: stopped (enabled: $enabled)"
+				return 3
+			fi
+			die "$name: no such service"
+		}
+
+		enable_service() {
+			name=$1
+			valid_name "$name" || die "bad service name: $name"
+			has_conf "$name" || has_initd "$name" || die "$name: no such service"
+			mkdir -p "$enabled_dir" || die "cannot create $enabled_dir"
+			if has_conf "$name"; then
+				ln -sf "../$name.conf" "$enabled_dir/$name"
+			else
+				ln -sf "$initd_dir/$name" "$enabled_dir/$name"
+			fi
+			echo "$name: enabled (starts at boot)"
+		}
+
+		disable_service() {
+			name=$1
+			valid_name "$name" || die "bad service name: $name"
+			rm -f "$enabled_dir/$name"
+			echo "$name: disabled (will not start at boot)"
+		}
+
+		list_services() {
+			seen=' '
+			printf '%-24s %-10s %-9s %s\n' NAME STATE ENABLED SOURCE
+			for conf in "$conf_dir"/*.conf; do
+				[ -f "$conf" ] || continue
+				name=${conf##*/}
+				name=${name%.conf}
+				seen="$seen$name "
+				state=stopped
+				running_pid "$name" >/dev/null && state=running
+				enabled=no
+				is_enabled "$name" && enabled=yes
+				printf '%-24s %-10s %-9s %s\n' "$name" "$state" "$enabled" conf
+			done
+			for script in "$initd_dir"/*; do
+				[ -x "$script" ] && [ -f "$script" ] || continue
+				name=${script##*/}
+				case "$seen" in *" $name "*) continue ;; esac
+				case "$name" in
+				README* | *.dpkg-* | skeleton*) continue ;;
+				esac
+				state='-'
+				[ -e "$(initd_marker "$name")" ] && state=started
+				enabled=no
+				is_enabled "$name" && enabled=yes
+				printf '%-24s %-10s %-9s %s\n' "$name" "$state" "$enabled" init.d
+			done
+		}
+
+		# Boot: start every enabled service, each bounded so one hanging
+		# init.d script cannot hold the rest (the shell is already up:
+		# the fallback init runs this in the background).
+		boot_services() {
+			started=0
+			failed=0
+			mkdir -p "$run_dir" 2>/dev/null
+			for link in "$enabled_dir"/*; do
+				[ -e "$link" ] || [ -L "$link" ] || continue
+				name=${link##*/}
+				if [ -x /usr/bin/timeout ] || [ -x /bin/timeout ]; then
+					timeout 20 "$self" "$name" start
+				else
+					"$self" "$name" start
+				fi
+				if [ $? -eq 0 ]; then
+					started=$((started + 1))
+				else
+					failed=$((failed + 1))
+				fi
+			done
+			echo "UML_BOOT_SERVICES:started=$started failed=$failed"
+		}
+
+		# Shutdown: stop everything we started, conf services first (they
+		# may depend on init.d ones), then init.d markers.
+		shutdown_services() {
+			for pf in "$run_dir"/*.pid; do
+				[ -f "$pf" ] || continue
+				name=${pf##*/}
+				stop_conf "${name%.pid}"
+			done
+			for marker in "$run_dir"/*.initd; do
+				[ -f "$marker" ] || continue
+				name=${marker##*/}
+				name=${name%.initd}
+				[ -x "$initd_dir/$name" ] &&
+					"$initd_dir/$name" stop >>"$(log_file "$name")" 2>&1
+				rm -f "$marker"
+				echo "$name: stopped (via $initd_dir/$name)"
+			done
+		}
+
+		case "$1" in
+		list | ls | '')
+			list_services
+			;;
+		_boot) boot_services ;;
+		_shutdown) shutdown_services ;;
+		_run) run_command "$2" ;;
+		_supervise) supervise "$2" ;;
+		-h | --help | help) usage ;;
+		*)
+			name=$1
+			action=$2
+			case "$action" in
+			start) start_service "$name" ;;
+			stop) stop_service "$name" ;;
+			restart)
+				stop_service "$name"
+				start_service "$name"
+				;;
+			status) status_service "$name" ;;
+			enable) enable_service "$name" ;;
+			disable) disable_service "$name" ;;
+			logs | log)
+				valid_name "$name" || die "bad service name: $name"
+				if [ -f "$(log_file "$name")" ]; then
+					tail -n "${3:-50}" "$(log_file "$name")"
+				else
+					echo "$name: no log yet (not started this boot)"
+				fi
+				;;
+			*)
+				usage >&2
+				exit 1
+				;;
+			esac
+			;;
+		esac
+	KSVC_EOF
+	chmod 0755 /newroot/usr/local/sbin/kernarium-service 2>/dev/null || true
+	if ! tree_has_program /newroot /usr/sbin/service &&
+		! tree_has_program /newroot /sbin/service &&
+		! tree_has_program /newroot /usr/bin/service &&
+		{ [ ! -e /newroot/usr/local/sbin/service ] ||
+			[ -L /newroot/usr/local/sbin/service ]; }; then
+		ln -sf kernarium-service /newroot/usr/local/sbin/service 2>/dev/null || true
+	fi
+	# Disabled examples: copy one to <name>.conf, edit, then
+	# `service <name> enable` to start it at boot.
+	if [ ! -e /newroot/etc/kernarium/services/sshd.conf.example ]; then
+		cat >/newroot/etc/kernarium/services/sshd.conf.example <<-'EOF' 2>/dev/null || true
+			# OpenSSH server. Needs host keys first: ssh-keygen -A
+			# (or just use the init.d script: service ssh start).
+			command=/usr/sbin/sshd -D -e
+			respawn=yes
+			description=OpenSSH server
+		EOF
+	fi
+	if [ ! -e /newroot/etc/kernarium/services/postgresql.conf.example ]; then
+		cat >/newroot/etc/kernarium/services/postgresql.conf.example <<-'EOF' 2>/dev/null || true
+			# PostgreSQL is easier through its init.d script, which
+			# handles clusters and permissions: service postgresql start
+			# A conf equivalent (adjust version and data directory):
+			# command=/usr/lib/postgresql/17/bin/postgres -D /var/lib/postgresql/17/main
+			# user=postgres
+			description=PostgreSQL (see comment)
+		EOF
+	fi
+	if [ ! -e /newroot/etc/kernarium/services/python-http.conf.example ]; then
+		cat >/newroot/etc/kernarium/services/python-http.conf.example <<-'EOF' 2>/dev/null || true
+			# A quick file server for CTF payloads.
+			command=python3 -m http.server 8000
+			workdir=/root
+			respawn=no
+			description=Python HTTP file server on port 8000
+		EOF
+	fi
+}
+
 # The init a container image without one gets. Debian and Ubuntu
 # docker images ship no init at all -- no systemd, no sysvinit, only
 # a shell -- so /sbin/init does not exist and switch_root died with
@@ -1093,6 +1586,19 @@ install_fallback_init() {
 				kill -TERM -"$console_pid" 2>/dev/null
 				kill -TERM "$console_pid" 2>/dev/null
 			fi
+			# Stop services before the filesystems go read-only,
+			# bounded so a stuck daemon cannot hold shutdown.
+			if [ -x /usr/local/sbin/kernarium-service ]; then
+				/usr/local/sbin/kernarium-service _shutdown &
+				svc_pid=$!
+				waited=0
+				while kill -0 "$svc_pid" 2>/dev/null &&
+					[ "$waited" -lt 15 ]; do
+					sleep 1
+					waited=$((waited + 1))
+				done
+				kill -KILL "$svc_pid" 2>/dev/null
+			fi
 			sync
 			echo s >/proc/sysrq-trigger 2>/dev/null
 			echo u >/proc/sysrq-trigger 2>/dev/null
@@ -1110,7 +1616,12 @@ install_fallback_init() {
 		trap power_off USR1 TERM
 		trap reboot_guest USR2 INT
 		echo "kernarium: no init in this image; fallback init, root shell"
-		echo "kernarium: poweroff/reboot work; install systemd-sysv for services"
+		echo "kernarium: service list, service <name> start|stop|status|enable; poweroff/reboot work"
+		# Enabled services start in the background: a hanging one
+		# must not delay the shell (UML_BOOT_SERVICES: in the log).
+		if [ -x /usr/local/sbin/kernarium-service ]; then
+			/usr/local/sbin/kernarium-service _boot &
+		fi
 		console=ttyS0
 		[ -e /dev/ttyS0 ] || console=console
 		agetty=
@@ -1138,6 +1649,7 @@ install_fallback_init() {
 	install_power_helper halt USR1
 	install_power_helper reboot USR2
 	install_power_helper shutdown USR1
+	install_service_manager
 }
 
 # The user network's fixed lease, set from the ramdisk before

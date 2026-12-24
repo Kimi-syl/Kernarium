@@ -30,7 +30,16 @@ and Ubuntu container images ship no init), it boots systemd directly if the
 tree has it, else a fallback init it installs at
 `/usr/local/libexec/kernarium-init` (`UML_BOOT_ENTRY_FALLBACK:<entry>`): a root
 shell on the serial console with working poweroff/reboot, until the guest
-installs a real init. Before `switch_root` it also neutralises every absent-device stall a full
+installs a real init. That guest also gets a small service manager
+(`kernarium-service`, linked as `service` when the tree has no real one) on
+every boot: definitions in `/etc/kernarium/services/<name>.conf` (foreground
+`command=`, optional `user=`/`workdir=`/`env_file=`/`respawn=`/`depends=`) or
+an existing `/etc/init.d/<name>` script, `service <name>
+start|stop|restart|status|enable|disable|logs`, enabled services started in
+the background at boot (`UML_BOOT_SERVICES:started=N failed=M`) and stopped
+before shutdown sync; pid files and logs live in `/run/kernarium-services/`.
+It is deliberately not systemd: no socket activation or cgroup limits, and
+`depends=` is start order only. Before `switch_root` it also neutralises every absent-device stall a full
 image can carry -- `fstab` and `crypttab` entries naming a device the guest
 does not have (a Fedora image's `/boot` and `/boot/efi` partitions, a LUKS
 volume left behind), mount/automount/swap units whose `What=` device is
