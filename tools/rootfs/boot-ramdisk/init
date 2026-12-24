@@ -736,6 +736,83 @@ sanitize_boot_devices() {
 	sanitize_mount_units "$1"
 }
 
+# Whether the resolver file $1 names a nameserver. Reading through a
+# relative symlink works against the tree; an absolute one resolves
+# against the ramdisk root and simply reads as absent here.
+resolver_has_nameserver() {
+	local line rest tab
+	[ -f "$1" ] || return 1
+	tab=$(printf '\t')
+	while IFS= read -r line || [ -n "$line" ]; do
+		while case "$line" in ' '* | "$tab"*) true ;; *) false ;; esac; do
+			line=${line#?}
+		done
+		case "$line" in
+		nameserver*)
+			rest=${line#nameserver}
+			case "$rest" in
+			' '* | "$tab"*) return 0 ;;
+			esac
+			;;
+		esac
+	done <"$1"
+	return 1
+}
+
+# A guest with no network manager of its own (the fallback init, a
+# container image) still needs DNS on the SLiRP user network, whose
+# resolver is 10.0.2.3 beside the 10.0.2.15 lease and 10.0.2.2
+# gateway configure_fallback_network sets. This runs on every boot,
+# not only at first unpack: a cached guest unpacked before this
+# existed, or one whose image ships a resolver file holding only
+# comments, otherwise boots with no nameserver at all and every
+# lookup fails as a temporary resolution error. A resolver that
+# already names a nameserver is the user's or the image's and is
+# never overwritten; a symlink in a tree carrying systemd is
+# systemd-resolved's stub and is left for it to fill. Any other
+# symlink dangles here (the base has no readlink to ask where it
+# points, and its runtime target is a file nothing in a
+# fallback-init guest ever writes), so it is replaced, not followed
+# into nowhere. The guest's own network setup may overwrite the
+# file afterwards. Best effort: a root that cannot be written boots
+# without DNS rather than not at all.
+ensure_resolver() {
+	local r=$1 path=$1/etc/resolv.conf reason=
+	if [ -L "$path" ]; then
+		if resolver_has_nameserver "$path"; then
+			echo "UML_BOOT_RESOLV:kept-symlink"
+			return 0
+		fi
+		if tree_has_program "$r" /usr/lib/systemd/systemd ||
+			tree_has_program "$r" /lib/systemd/systemd; then
+			echo "UML_BOOT_RESOLV:kept-managed"
+			return 0
+		fi
+		reason=dangling-symlink
+		rm -f "$path"
+	elif [ ! -e "$path" ]; then
+		reason=missing
+	elif resolver_has_nameserver "$path"; then
+		echo "UML_BOOT_RESOLV:kept"
+		return 0
+	elif [ -s "$path" ]; then
+		reason=no-nameserver
+	else
+		reason=empty
+	fi
+	if mkdir -p "$r/etc" 2>/dev/null &&
+		printf '%s\n' \
+			'# Kernarium SLiRP user network' \
+			'nameserver 10.0.2.3' \
+			'nameserver 1.1.1.1' \
+			'options timeout:2 attempts:2' \
+			>"$path" 2>/dev/null; then
+		echo "UML_BOOT_RESOLV:written:$reason"
+	else
+		echo "UML_BOOT_RESOLV:warn:$reason"
+	fi
+}
+
 # Container images ship no serial console login, a locked root, a
 # cloned machine identity and sometimes an fstab and resolver for a
 # network that is not here. Fix that once, at first unpack, guarded by
@@ -855,17 +932,10 @@ fixup_container_rootfs() {
 	# init on its device timeout; the overlay is already mounted
 	# by the time it reads them.
 	sanitize_fstab "$r"
-	# A resolver the image ships is kept. A missing, empty or symlinked
-	# one (a stub resolver's runtime file, which nothing here runs)
-	# gets a public fallback the guest's network setup may overwrite.
-	if [ -L "$r/etc/resolv.conf" ] || [ ! -s "$r/etc/resolv.conf" ]; then
-		rm -f "$r/etc/resolv.conf"
-		if mkdir -p "$r/etc"; then
-			printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' \
-				>"$r/etc/resolv.conf" ||
-				echo "UML_BOOT_FIXUP_WARN:resolv.conf"
-		fi
-	fi
+	# A resolver the image ships is kept; one naming no nameserver
+	# gets the user network's. ensure_resolver also runs on every
+	# later boot, for guests cached before it existed.
+	ensure_resolver "$r"
 	if [ -L "$r/etc/hosts" ] || [ ! -s "$r/etc/hosts" ]; then
 		rm -f "$r/etc/hosts"
 		if mkdir -p "$r/etc"; then
@@ -1078,12 +1148,27 @@ install_fallback_init() {
 # Best effort: a base built before the ip applet, or a guest with
 # no eth0, boots offline rather than not at all.
 configure_fallback_network() {
-	[ -x /bin/ip ] || return 0
+	local addrs
+	if [ ! -x /bin/ip ]; then
+		echo "UML_BOOT_NET:no-ip-applet"
+		return 0
+	fi
 	/bin/ip link set lo up 2>/dev/null || true
-	/bin/ip link show eth0 >/dev/null 2>&1 || return 0
+	if ! /bin/ip link show eth0 >/dev/null 2>&1; then
+		echo "UML_BOOT_NET:no-eth0"
+		return 0
+	fi
 	/bin/ip link set eth0 up 2>/dev/null || true
 	/bin/ip addr add 10.0.2.15/24 dev eth0 2>/dev/null || true
 	/bin/ip route add default via 10.0.2.2 2>/dev/null || true
+	# Say whether the lease landed: a guest that then cannot
+	# resolve is a DNS problem, one without the address is not,
+	# and the two were indistinguishable in the log before.
+	addrs=$(/bin/ip addr show eth0 2>/dev/null)
+	case "$addrs" in
+	*10.0.2.15*) echo "UML_BOOT_NET:eth0=10.0.2.15/24 gw=10.0.2.2" ;;
+	*) echo "UML_BOOT_NET:eth0-unconfigured" ;;
+	esac
 }
 
 # Choose what switch_root execs when the entry is /sbin/init but the
@@ -1366,6 +1451,13 @@ fi
 # devtmpfs sanitize_fstab probes, and through the overlay upper
 # (or the direct root) so the edit persists where the guest does.
 sanitize_boot_devices /newroot
+# Every guest, every boot: a resolver naming no nameserver (missing,
+# empty, comments only, or a dangling stub symlink in a tree with no
+# systemd to fill it) gets the SLiRP user network's, or a
+# fallback-init guest such as Kali docker can never resolve the
+# archive it needs to install anything from. One already naming a
+# nameserver, and systemd-resolved's stub symlink, are kept.
+ensure_resolver /newroot
 # A tree with no /sbin/init (Debian/Ubuntu docker) gets a fallback
 # entry here, while the new root is still writable through the
 # overlay and /dev/null still exists for the writes.

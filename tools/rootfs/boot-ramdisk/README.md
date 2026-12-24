@@ -38,7 +38,13 @@ absent, and the GPT auto-generator when no attached disk has a GPT -- each
 of which would otherwise stall systemd on a 45s device timeout every boot;
 present devices and pseudo-filesystems stay, and the log lines
 (`UML_BOOT_FSTAB:`, `UML_BOOT_CRYPTTAB:`, `UML_BOOT_UNITS:`) say what was
-changed. Root
+changed. It also leaves every guest a resolver that can answer: an
+`/etc/resolv.conf` naming no nameserver (missing, empty, comments only, or a
+dangling stub symlink in a tree with no systemd) is written with the SLiRP
+user network's resolver (`10.0.2.3`, then `1.1.1.1`) on every boot, while one
+already naming a nameserver and systemd-resolved's stub symlink are kept
+(`UML_BOOT_RESOLV:`); a fallback-init guest's `eth0` lease is set from the
+ramdisk before `switch_root` and reported as `UML_BOOT_NET:`. Root
 overlay modes: `tmpfs` (throwaway overlay, Kernarium's
 default), `ext4` (formatted afresh on the named device, erasing prior contents),
 and `none` (read-write root directly, as in [`../starter/boot.env`](../starter/boot.env)).
