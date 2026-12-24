@@ -45,7 +45,9 @@ does not have (a Fedora image's `/boot` and `/boot/efi` partitions, a LUKS
 volume left behind), mount/automount/swap units whose `What=` device is
 absent, and the GPT auto-generator when no attached disk has a GPT -- each
 of which would otherwise stall systemd on a 45s device timeout every boot;
-present devices and pseudo-filesystems stay, and the log lines
+present devices and pseudo-filesystems stay, a mask left on a shipped unit
+is removed again (`UML_BOOT_UNIT_UNMASKED:`) once its device is present,
+and the log lines
 (`UML_BOOT_BLKID:`, `UML_BOOT_FSTAB:` including `absent`/`symlink`,
 `UML_BOOT_FSTAB_LINE:`/`UML_BOOT_FSTAB_VERIFY:` re-reading the file systemd
 will see, `UML_BOOT_CRYPTTAB:`, `UML_BOOT_UNITS:`) say what was changed and

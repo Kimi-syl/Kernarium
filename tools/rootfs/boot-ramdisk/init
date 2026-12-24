@@ -749,13 +749,46 @@ unit_what() {
 # /etc, and the GPT auto-generator is disabled when no attached
 # disk carries a GPT for it to discover partitions on -- the root
 # here is a partition image, so it can only invent waits for an
-# ESP or swap partition that was not brought over.
+# ESP or swap partition that was not brought over. A mask this
+# leaves behind is not permanent: when the shipped unit's device
+# is present again (a real disk attached, the image reimported
+# whole), the mask is removed on that boot, so the mount can
+# start; a mask whose shipped unit or device is still absent is
+# left alone, as it may be the guest owner's own. The shipped
+# *.wants links were never removed, so unmasking alone restores
+# the unit to the boot transaction.
 sanitize_mount_units() {
-	local r=$1 devdir=${2:-/dev} ident unit name what dir link
-	local disabled=0 masked=0
+	local r=$1 devdir=${2:-/dev} ident unit name what dir link shipped
+	local disabled=0 masked=0 unmasked=0
 	[ -d "$r/etc/systemd/system" ] ||
 		[ -d "$r/usr/lib/systemd/system" ] || return 0
 	ident=$(device_identities "$devdir")
+	for unit in "$r"/etc/systemd/system/*.mount \
+		"$r"/etc/systemd/system/*.automount \
+		"$r"/etc/systemd/system/*.swap; do
+		# A mask is a symlink to /dev/null; the base has no
+		# readlink, so identity with the ramdisk's /dev/null
+		# (where an absolute target resolves) is the test.
+		# If the shell's test lacks -ef this never fires and
+		# the mask simply stays: fail-safe, never wrong.
+		[ -L "$unit" ] && [ "$unit" -ef /dev/null ] || continue
+		name=${unit##*/}
+		shipped=
+		for dir in usr/lib/systemd/system lib/systemd/system; do
+			if [ -f "$r/$dir/$name" ]; then
+				shipped=$r/$dir/$name
+				break
+			fi
+		done
+		[ -n "$shipped" ] || continue
+		what=$(unit_what "$shipped")
+		[ -n "$what" ] || continue
+		spec_present "$what" "$ident" "$devdir" "$r" || continue
+		if rm -f "$unit"; then
+			unmasked=$((unmasked + 1))
+			echo "UML_BOOT_UNIT_UNMASKED:$name:$what"
+		fi
+	done
 	for unit in "$r"/etc/systemd/system/*.mount \
 		"$r"/etc/systemd/system/*.automount \
 		"$r"/etc/systemd/system/*.swap; do
@@ -813,7 +846,7 @@ sanitize_mount_units() {
 		done
 		;;
 	esac
-	echo "UML_BOOT_UNITS:disabled=$disabled masked=$masked"
+	echo "UML_BOOT_UNITS:disabled=$disabled masked=$masked unmasked=$unmasked"
 }
 
 # Every absent-device stall a full image can carry, sanitised on
