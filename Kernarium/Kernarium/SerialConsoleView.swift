@@ -137,6 +137,7 @@ final class SerialConsoleController: ObservableObject {
         guard !data.isEmpty else { return }
         guard terminalView?.surface != nil else {
             pendingOutput.append(data)
+            if pendingOutput.count > 4_194_304 { pendingOutput.removeFirst(pendingOutput.count - 4_194_304) }
             return
         }
         session.receive(data)
@@ -631,10 +632,14 @@ final class ConsoleResizeForwarder: @unchecked Sendable {
             lastSent = nil
         }
         let line = "\(size.columns) \(size.rows)\n"
-        let sent = line.withCString { pointer in
-            write(descriptor, pointer, strlen(pointer))
+        var sent = 0
+        let bytes = Array(line.utf8)
+        while sent < bytes.count {
+            let n = bytes.withUnsafeBufferPointer { write(descriptor, $0.baseAddress!.advanced(by: sent), bytes.count - sent) }
+            if n <= 0 { break }
+            sent += n
         }
-        if sent == line.utf8.count {
+        if sent == bytes.count {
             lastSent = size
             pending = nil
         } else {
@@ -667,6 +672,7 @@ struct SerialConsoleSelectionSheet: View {
                 .navigationTitle("Select text")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("Copy") { UIPasteboard.general.string = request.text; dismiss() } }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("Done") { dismiss() }
                     }

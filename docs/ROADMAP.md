@@ -8,7 +8,7 @@
 ## Next
 - Snapshot/backup, guest library (implemented: overlay snapshots with restore safety copy, search/sort/pin/duplicate, storage summary)
 - GPU/Steam tuning
-- Clipboard, resize, persistence polish
+- Clipboard, resize, persistence polish (implemented: selection Copy, capped pending console output, partial-write resize forwarding, overlay fsync on grow)
 
 ## Later
 - Tier 1 containers inside the guest (implemented: `kernarium-container` helper installed by boot /init, boot-menu Containers sheet; needs rebuilt boot base), JIT stated per start with visible on/off badge (implemented; was silently gadgets)

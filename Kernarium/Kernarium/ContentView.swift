@@ -831,6 +831,7 @@ enum OverlayDisk {
             let handle = try FileHandle(forWritingTo: disk)
             defer { try? handle.close() }
             try handle.truncate(atOffset: requestedByteCount)
+            try handle.synchronize()
         }
         return disk
     }
