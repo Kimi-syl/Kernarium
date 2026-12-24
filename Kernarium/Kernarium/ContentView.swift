@@ -1254,7 +1254,14 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
     /// Whether a switch to `filename` may be asked for at all, saying
     /// why not where the person can see it.
     private func validateSwitch(filename: String) -> Bool {
-        guard phase == .running, filename != runningGuestName else {
+        // One switch at a time: a second ask while the first guest is
+        // still powering off would send it another power key and serial
+        // poweroff, and overwrite the guest it was switching to. A
+        // fallback-init (docker) guest re-entered its shutdown on the
+        // second ask and crashed instead of switching.
+        guard phase == .running, filename != runningGuestName,
+            pendingSwitchFilename == nil, pendingHibernateSwap == nil
+        else {
             return false
         }
         guard let selection = RootfsImage.selection(named: filename) else {

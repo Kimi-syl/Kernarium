@@ -743,17 +743,43 @@ install_fallback_init() {
 		elif [ -x /sbin/udhcpc ]; then
 			/sbin/udhcpc -i eth0 >/dev/null 2>&1 &
 		fi
-		power_off() {
+		console_pid=
+		shutting_down=
+		# One shutdown only, however it is asked for: a guest switch
+		# sends the power key and a serial poweroff together, and a
+		# second switch tap (or the TERM kernel shutdown sends its
+		# processes) must not re-enter here and drive a second
+		# kernel_power_off alongside the first -- that crashes the
+		# host process instead of switching guests. Signals are
+		# ignored from the first ask, the console child is stopped
+		# before the filesystems are synced and remounted read-only
+		# (the sequence a real init's shutdown ends with; sysrq o/b
+		# alone leaves the overlay mounted read-write), and PID 1
+		# never exits: if the sysrq write returns instead of ending
+		# the run, exiting would panic the kernel ("Attempted to
+		# kill init") and abort the application, so it keeps asking.
+		shutdown_guest() {
+			[ -n "$shutting_down" ] && return
+			shutting_down=1
+			trap '' USR1 USR2 TERM INT HUP
+			echo "kernarium: shutting down"
+			if [ -n "$console_pid" ]; then
+				kill -TERM -"$console_pid" 2>/dev/null
+				kill -TERM "$console_pid" 2>/dev/null
+			fi
 			sync
-			echo o >/proc/sysrq-trigger 2>/dev/null
-			sleep 2
-			exit 0
+			echo s >/proc/sysrq-trigger 2>/dev/null
+			echo u >/proc/sysrq-trigger 2>/dev/null
+			while :; do
+				echo "$1" >/proc/sysrq-trigger 2>/dev/null
+				sleep 5
+			done
+		}
+		power_off() {
+			shutdown_guest o
 		}
 		reboot_guest() {
-			sync
-			echo b >/proc/sysrq-trigger 2>/dev/null
-			sleep 2
-			exit 0
+			shutdown_guest b
 		}
 		trap power_off USR1 TERM
 		trap reboot_guest USR2 INT
@@ -774,7 +800,9 @@ install_fallback_init() {
 			else
 				/bin/sh -l </dev/"$console" >/dev/"$console" 2>&1 &
 			fi
-			wait $!
+			console_pid=$!
+			wait "$console_pid"
+			console_pid=
 			sleep 1
 		done
 	EOF
