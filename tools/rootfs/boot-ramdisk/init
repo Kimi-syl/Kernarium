@@ -534,9 +534,21 @@ spec_present() {
 # guests unpacked before it existed keep their state. $2 is the
 # device directory to probe, /dev unless a test says otherwise.
 sanitize_fstab() {
-	local r=$1 devdir=${2:-/dev} line spec fstype options rest
-	local device present changed=0 ident=
-	[ -f "$r/etc/fstab" ] && [ ! -L "$r/etc/fstab" ] || return 0
+	local r=$1 devdir=${2:-/dev} line spec mountpoint fstype options rest
+	local device present changed=0 ident= verify=0
+	if [ -L "$r/etc/fstab" ]; then
+		# An absolute symlink resolves against the ramdisk
+		# root here, not the guest's, so it cannot be edited
+		# safely; say so instead of returning silently (a
+		# Fedora boot with no UML_BOOT_FSTAB line at all is
+		# what made the 45s wait undebuggable).
+		echo "UML_BOOT_FSTAB:symlink"
+		return 0
+	fi
+	if [ ! -f "$r/etc/fstab" ]; then
+		echo "UML_BOOT_FSTAB:absent"
+		return 0
+	fi
 	for device in "$devdir"/*; do
 		[ -b "$device" ] || [ -f "$device" ] || continue
 		ident="$ident $(blkid "$device" 2>/dev/null)"
@@ -547,7 +559,7 @@ sanitize_fstab() {
 		'' | '#'*) ;;
 		*)
 			set -- $line
-			spec=${1-} fstype=${3-} options=${4-}
+			spec=${1-} mountpoint=${2-} fstype=${3-} options=${4-}
 			present=0
 			case "$fstype" in
 			tmpfs | ramfs | proc | sysfs | devpts | devtmpfs | \
@@ -597,6 +609,24 @@ sanitize_fstab() {
 				present=1
 				;;
 			esac
+			# Belt and braces by mountpoint: no bootloader
+			# runs here, so a /boot or /boot/efi entry naming
+			# an absent UUID can only stall, whatever its
+			# fstype or options claimed above.
+			case "$mountpoint" in
+			/boot | /boot/efi | /efi)
+				case "$spec" in
+				UUID=* | /dev/disk/by-uuid/*)
+					rest=${spec#UUID=}
+					rest=${rest#/dev/disk/by-uuid/}
+					case "$ident" in
+					*"UUID=\"$rest\""*) ;;
+					*) present=0 ;;
+					esac
+					;;
+				esac
+				;;
+			esac
 			if [ "$present" = 0 ]; then
 				line="#$line"
 				changed=1
@@ -617,6 +647,35 @@ sanitize_fstab() {
 	fi
 	rm -f "$r/etc/fstab.uml-fixup"
 	echo "UML_BOOT_FSTAB:changed=$changed"
+	# Verify against the file systemd will actually read, and
+	# log its /boot lines verbatim: if a wait survives this,
+	# the log alone must show whether the edit landed.
+	set -f
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+		'') continue ;;
+		esac
+		rest=${line#\#}
+		set -- $rest
+		case "${2-}" in
+		/boot | /boot/efi | /efi)
+			echo "UML_BOOT_FSTAB_LINE:$line"
+			case "$line" in '#'*) continue ;; esac
+			case "${1-}" in
+			UUID=* | /dev/disk/by-uuid/*)
+				rest=${1#UUID=}
+				rest=${rest#/dev/disk/by-uuid/}
+				case "$ident" in
+				*"UUID=\"$rest\""*) ;;
+				*) verify=$((verify + 1)) ;;
+				esac
+				;;
+			esac
+			;;
+		esac
+	done <"$r/etc/fstab"
+	set +f
+	echo "UML_BOOT_FSTAB_VERIFY:absent-boot-entries=$verify"
 }
 
 
@@ -626,7 +685,14 @@ sanitize_fstab() {
 # Comment those entries; a present device keeps its entry.
 sanitize_crypttab() {
 	local r=$1 devdir=${2:-/dev} line spec ident changed=0
-	[ -f "$r/etc/crypttab" ] && [ ! -L "$r/etc/crypttab" ] || return 0
+	if [ -L "$r/etc/crypttab" ]; then
+		echo "UML_BOOT_CRYPTTAB:symlink"
+		return 0
+	fi
+	if [ ! -f "$r/etc/crypttab" ]; then
+		echo "UML_BOOT_CRYPTTAB:absent"
+		return 0
+	fi
 	ident=$(device_identities "$devdir")
 	set -f
 	while IFS= read -r line || [ -n "$line" ]; do
@@ -658,6 +724,24 @@ sanitize_crypttab() {
 	echo "UML_BOOT_CRYPTTAB:changed=$changed"
 }
 
+# The first What= value in unit file $1, read in pure shell: the
+# pinned boot base carries no head applet (verify_base.py
+# REQUIRED_LINKS), and piping through it made every unit look
+# What-less on device, so boot.mount/boot-efi.mount were never
+# disabled and Fedora kept its 45s wait. No external command the
+# base does not link may be used in this file's ramdisk path.
+unit_what() {
+	local line
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+		What=*)
+			printf '%s' "${line#What=}"
+			return 0
+			;;
+		esac
+	done <"$1"
+}
+
 # And through hand-written or shipped mount, automount and swap
 # units whose What= device is absent: each waits out the same
 # device timeout. An /etc unit is moved aside (never deleted, so
@@ -676,7 +760,7 @@ sanitize_mount_units() {
 		"$r"/etc/systemd/system/*.automount \
 		"$r"/etc/systemd/system/*.swap; do
 		[ -f "$unit" ] && [ ! -L "$unit" ] || continue
-		what=$(sed -n 's/^What=//p' "$unit" | head -n 1)
+		what=$(unit_what "$unit")
 		[ -n "$what" ] || continue
 		spec_present "$what" "$ident" "$devdir" "$r" && continue
 		name=${unit##*/}
@@ -695,7 +779,7 @@ sanitize_mount_units() {
 			name=${unit##*/}
 			exists_in_tree "$r/etc/systemd/system/$name" &&
 				continue
-			what=$(sed -n 's/^What=//p' "$unit" | head -n 1)
+			what=$(unit_what "$unit")
 			[ -n "$what" ] || continue
 			spec_present "$what" "$ident" "$devdir" "$r" &&
 				continue
@@ -704,6 +788,10 @@ sanitize_mount_units() {
 					"$r/etc/systemd/system/$name"; then
 				masked=$((masked + 1))
 				echo "UML_BOOT_UNIT_MASKED:$name:$what"
+				for link in \
+					"$r"/etc/systemd/system/*.wants/"$name"; do
+					[ -L "$link" ] && rm -f "$link"
+				done
 			fi
 		done
 	done
@@ -731,9 +819,12 @@ sanitize_mount_units() {
 # Every absent-device stall a full image can carry, sanitised on
 # every boot before the guest init reads any of it.
 sanitize_boot_devices() {
-	sanitize_fstab "$1"
-	sanitize_crypttab "$1"
-	sanitize_mount_units "$1"
+	# The identities every decision below is based on, so a
+	# surviving wait can be judged from the log alone.
+	echo "UML_BOOT_BLKID:$(device_identities "${2:-/dev}")"
+	sanitize_fstab "$1" "$2"
+	sanitize_crypttab "$1" "$2"
+	sanitize_mount_units "$1" "$2"
 }
 
 # Whether the resolver file $1 names a nameserver. Reading through a

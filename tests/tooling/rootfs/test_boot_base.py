@@ -168,6 +168,13 @@ def main() -> int:
         not any("command -v" in line or "which " in line for line in code),
         "the per-run /init probes for programs the base does not provide",
     )
+    # The pinned base links only verify_base.REQUIRED_LINKS applets;
+    # head is not one, and piping What= through it silently disabled
+    # mount-unit sanitising on device (Fedora's 45s device wait).
+    require(
+        not any(" head " in f" {line} " or "|head" in line for line in code),
+        "the per-run /init uses head, which the boot base does not provide",
+    )
     session = boot_ramdisk / "session"
     require(
         session.stat().st_mode & 0o111 == 0o111,

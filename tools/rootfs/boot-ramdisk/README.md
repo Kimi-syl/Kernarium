@@ -46,8 +46,12 @@ volume left behind), mount/automount/swap units whose `What=` device is
 absent, and the GPT auto-generator when no attached disk has a GPT -- each
 of which would otherwise stall systemd on a 45s device timeout every boot;
 present devices and pseudo-filesystems stay, and the log lines
-(`UML_BOOT_FSTAB:`, `UML_BOOT_CRYPTTAB:`, `UML_BOOT_UNITS:`) say what was
-changed. It also leaves every guest a resolver that can answer: an
+(`UML_BOOT_BLKID:`, `UML_BOOT_FSTAB:` including `absent`/`symlink`,
+`UML_BOOT_FSTAB_LINE:`/`UML_BOOT_FSTAB_VERIFY:` re-reading the file systemd
+will see, `UML_BOOT_CRYPTTAB:`, `UML_BOOT_UNITS:`) say what was changed and
+prove the edit landed. The ramdisk path may only use applets the pinned
+base links (`verify_base.py` `REQUIRED_LINKS`); anything else fails
+silently on device, as `head` did. It also leaves every guest a resolver that can answer: an
 `/etc/resolv.conf` naming no nameserver (missing, empty, comments only, or a
 dangling stub symlink in a tree with no systemd) is written with the SLiRP
 user network's resolver (`10.0.2.3`, then `1.1.1.1`) on every boot, while one
