@@ -2,6 +2,7 @@
 
 import Foundation
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 /// One entry in Documents the boot menu can show: a bootable guest (rootfs
@@ -163,6 +164,7 @@ struct BootMenuView: View {
     @State private var sortMode: SortMode = .name
     @State private var guestSettings: [String: GuestSettings] = [:]
     @State private var busy = false
+    @State private var diagnosticsCopied = false
 
     enum SortMode: String, CaseIterable, Identifiable {
         case name = "Name"
@@ -340,6 +342,34 @@ struct BootMenuView: View {
                         reload()
                         setActive(filename)
                     }
+                }
+                Section {
+                    Button {
+                        UIPasteboard.general.string =
+                            KernariumDiagnostics.current(
+                                activeFilename: activeFilename,
+                                runningFilename: runningFilename,
+                                storageSummary: storageSummary,
+                                entries: entries
+                            )
+                        diagnosticsCopied = true
+                    } label: {
+                        Label(
+                            diagnosticsCopied
+                                ? "Diagnostics copied" : "Copy diagnostics",
+                            systemImage: diagnosticsCopied
+                                ? "checkmark" : "doc.on.clipboard"
+                        )
+                    }
+                    .accessibilityIdentifier("bootMenuCopyDiagnosticsButton")
+                } header: {
+                    Text("Support")
+                } footer: {
+                    Text(
+                        "Copies the build, JIT readiness, storage and "
+                            + "guest list for a bug report. No device "
+                            + "identifier or file contents."
+                    )
                 }
                 Section {
                     Toggle("Boot last guest automatically", isOn: $autoBootLast)

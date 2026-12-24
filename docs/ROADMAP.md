@@ -12,4 +12,4 @@
 
 ## Later
 - Tier 1 containers inside the guest (implemented: `kernarium-container` helper installed by boot /init, boot-menu Containers sheet; needs rebuilt boot base), JIT stated per start with visible on/off badge (implemented; was silently gadgets)
-- Dual guest research ([research](dual-running-and-native-performance.md): hibernate-swap measurement implemented — quiesce, confirmed settled storage, clean power-off, boot other guest, timed legs and swap-back record; RAM is not yet resident across the swap, two live kernels is a redesign), app distribution
+- Dual guest research ([research](dual-running-and-native-performance.md): hibernate-swap measurement implemented — quiesce, confirmed settled storage, clean power-off, boot other guest, timed legs and swap-back record; RAM is not yet resident across the swap, two live kernels is a redesign), app distribution, copy-diagnostics for bug reports (implemented: build/JIT/storage/guest list, no device identifier)
