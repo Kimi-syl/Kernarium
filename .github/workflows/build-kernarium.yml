@@ -12,6 +12,10 @@ on:
         description: "Rebuild boot base instead of using the pinned artifact"
         type: boolean
         default: false
+      publish_release:
+        description: "Publish a GitHub Release with IPA + AltStore source"
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -79,6 +83,9 @@ jobs:
 
   build:
     needs: boot-base
+    permissions:
+      contents: write
+      actions: read
     # boot-base is skipped on normal (pinned-artifact) runs.
     if: ${{ !cancelled() && (needs.boot-base.result == 'success' || needs.boot-base.result == 'skipped') }}
     # Xcode 27 / iOS 26 SDK runner (deployment target is iOS 26.0).
@@ -434,4 +441,33 @@ jobs:
           path: .build/Kernarium-unsigned.ipa
           if-no-files-found: error
           retention-days: 30
+      - name: Publish release (IPA + AltStore source)
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          app=$(find .build/Kernarium.xcarchive/Products/Applications -maxdepth 1 -name '*.app' | head -1)
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")
+          build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")
+          bundle=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")
+          tag="v${version}-build.${{ github.run_number }}"
+          size=$(stat -f%z .build/Kernarium-unsigned.ipa)
+          python3 - "$bundle" "$version" "$build" "$size" "$tag" <<'PYEOF'
+          import json,sys,datetime
+          bundle,version,build,size,tag=sys.argv[1:6]
+          repo="${{ github.repository }}"
+          src={"name":"Kernarium","identifier":bundle+".source","apps":[{
+            "name":"Kernarium","bundleIdentifier":bundle,"developerName":"Kernarium",
+            "localizedDescription":"Arm64 Linux (UML) guests on iOS. Unsigned IPA; AltStore/SideStore re-signs at install.",
+            "versions":[{"version":version,"buildVersion":build,
+              "date":datetime.date.today().isoformat(),
+              "downloadURL":f"https://github.com/{repo}/releases/download/{tag}/Kernarium-unsigned.ipa",
+              "size":int(size),"minOSVersion":"26.0"}]}]}
+          open(".build/altstore-source.json","w").write(json.dumps(src,indent=2))
+          PYEOF
+          gh release create "$tag" .build/Kernarium-unsigned.ipa .build/altstore-source.json \
+            --title "Kernarium $tag" \
+            --notes "Unsigned IPA for AltStore/SideStore. Add altstore-source.json as an AltStore source for updates."
+
 # Rebuild trigger 2026-12-22: clipboard OSC52 + missing rootfs notice (ac67123)
