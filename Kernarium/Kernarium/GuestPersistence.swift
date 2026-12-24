@@ -152,6 +152,33 @@ final class GuestPersistence {
         }
     }
 
+    /// Quiesces the guest for a hibernate-swap: writeback, suspend, and
+    /// on a physical device RAM hibernation, then resumes it so it can
+    /// power off cleanly. The RAM image belongs to the live run and
+    /// cannot be held while another guest boots, so this leg proves the
+    /// guest settled and measures the hibernation; it does not keep the
+    /// guest resident. Says on the main actor what the quiesce reported
+    /// and how long quiesce plus resume took.
+    func hibernateForSwap(
+        finished: @escaping @MainActor (GuestSettle, TimeInterval) -> Void
+    ) {
+        let assertion = BackgroundTaskAssertion(named: "guest-sync")
+        queue.async {
+            let started = Date()
+            let settle = GuestSettle.quiesce()
+            kernarium_runtime_loader_resume()
+            let elapsed = Date().timeIntervalSince(started)
+            Task { @MainActor in
+                print(
+                    "Kernarium: "
+                        + settle.logLine(reason: "hibernate-swap")
+                )
+                assertion.end()
+                finished(settle, elapsed)
+            }
+        }
+    }
+
     /// Writes the guest's storage back and suspends it with its RAM kept in
     /// the process, for a device too short of space for a hibernation image,
     /// behind whatever the queue already holds. Says on the main actor once

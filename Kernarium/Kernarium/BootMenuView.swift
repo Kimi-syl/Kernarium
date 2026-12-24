@@ -58,6 +58,9 @@ struct BootMenuView: View {
     /// The guest running now, when the menu is shown over it for a switch.
     /// Its row offers no Boot button, and other rows say Switch.
     var runningFilename: String?
+    /// Hibernate-swap to a guest, when the menu is shown over a running
+    /// one: quiesce first, switch only on confirmed settled storage.
+    var hibernateBoot: ((String) -> Void)?
 
     @State private var entries: [BootMenuEntry] = []
     @State private var activeFilename = ""
@@ -243,13 +246,19 @@ struct BootMenuView: View {
                         )
                     }
                     .accessibilityIdentifier("bootMenuContainersButton")
+                    HibernateSwapRow(
+                        runningFilename: runningFilename,
+                        hibernateBoot: hibernateBoot
+                    )
                 } header: {
                     Text("Second system")
                 } footer: {
                     Text(
                         "Run another rootfs inside the guest in "
                             + "namespaces, at native kernel speed, "
-                            + "instead of booting a second kernel."
+                            + "instead of booting a second kernel. "
+                            + "Hibernate & switch settles the running "
+                            + "guest before booting another."
                     )
                 }
                 Section("Docker image") {
@@ -390,11 +399,24 @@ struct BootMenuView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 } else {
-                    Button(runningFilename == nil ? "Boot" : "Switch") {
-                        boot(entry.name)
+                    VStack(alignment: .trailing, spacing: 6) {
+                        Button(runningFilename == nil ? "Boot" : "Switch") {
+                            boot(entry.name)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier(
+                            "bootMenuBoot-\(entry.name)"
+                        )
+                        if runningFilename != nil, let hibernateBoot {
+                            Button("Hibernate & switch") {
+                                hibernateBoot(entry.name)
+                            }
+                            .buttonStyle(.bordered)
+                            .accessibilityIdentifier(
+                                "bootMenuHibernate-\(entry.name)"
+                            )
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .accessibilityIdentifier("bootMenuBoot-\(entry.name)")
                 }
             }
         }
@@ -441,6 +463,19 @@ struct BootMenuView: View {
                     setActive(entry.name)
                 } label: {
                     Label("Set active", systemImage: "checkmark.circle")
+                }
+                if runningFilename != nil,
+                    entry.name != runningFilename,
+                    let hibernateBoot
+                {
+                    Button {
+                        hibernateBoot(entry.name)
+                    } label: {
+                        Label(
+                            "Hibernate & switch",
+                            systemImage: "arrow.triangle.swap"
+                        )
+                    }
                 }
             }
             Button {

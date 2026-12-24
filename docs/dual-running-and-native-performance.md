@@ -61,7 +61,7 @@ guest kernel (UML, native arm64, linked into the runtime framework)
 | --- | --- | --- |
 | 0 | Fast switch: power one guest off, boot another in the same process | Implemented (same flavour; cross-flavour needs relaunch) |
 | 1 | Many systems at once inside one guest: Docker/LXC/systemd-nspawn containers, namespaces | Possible today; the kernel carries namespaces/SELinux |
-| 2 | Two guests resident, one live, one quiesced/hibernated; swap without reboot | Building blocks exist; product work remains |
+| 2 | Two guests resident, one live, one quiesced/hibernated; swap without reboot | Measurement step implemented (below); resident RAM remains |
 | 3 | Two live kernels, same flavour (Linux + Linux) | Blocked by the five assumptions below |
 | 4 | Two live kernels, cross-flavour (Android + Linux) | Tier 3 plus the loader flavour latch |
 | 5 | Two processes | Not available to an iOS app; do not plan on it |
@@ -82,6 +82,15 @@ second guest still needs its RAM and kernel window held while the
 first runs, which is the same address-space problem as Tier 3 in
 miniature; a hibernated-to-disk second guest avoids that and swaps at
 disk speed. Measure swap time before promising it.
+
+The measurement step is implemented as Hibernate & switch in the boot
+menu: quiesce the running guest, switch only when its storage is
+confirmed settled, resume it to power off cleanly, boot the chosen
+guest, and record the hibernate, shutdown and total legs with a
+swap-back offer. The hibernated RAM image belongs to the live run, so
+disk state survives the swap and RAM does not; the recorded legs are
+the evidence for whether holding RAM across a swap is worth the
+runtime work.
 
 ### The five blockers for two live kernels
 

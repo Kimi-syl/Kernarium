@@ -130,7 +130,11 @@ struct ContentView: View {
                     switchMenuPresented = false
                     launcher.requestSwitch(filename: filename)
                 },
-                runningFilename: launcher.runningGuestName
+                runningFilename: launcher.runningGuestName,
+                hibernateBoot: { filename in
+                    switchMenuPresented = false
+                    launcher.requestHibernateSwitch(filename: filename)
+                }
             )
         }
         .alert(
@@ -1031,6 +1035,13 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
     private(set) var loadedFlavor: GuestFlavor?
     /// A guest to boot as soon as the running one has powered off cleanly.
     private var pendingSwitchFilename: String?
+    /// A hibernate-swap in flight (`HibernateSwap.swift`): the running
+    /// guest is quiesced and its storage confirmed settled before it is
+    /// asked to power off and the chosen guest boots.
+    private var pendingHibernateSwap: PendingHibernateSwap?
+    /// The last completed hibernate-swap, for its measured legs.
+    @Published private(set) var lastHibernateSwap =
+        HibernateSwapStore.load()
     @Published private(set) var switchRefusal: String?
     /// The engine the current run got, as `GuestJitState` says. A run
     /// that fell back to gadgets shows the warning badge until tapped.
@@ -1195,16 +1206,69 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
     /// used here. Cross-flavour switches are refused: the loader latches
     /// one runtime flavour per process.
     func requestSwitch(filename: String) {
-        guard phase == .running, filename != runningGuestName else { return }
+        guard validateSwitch(filename: filename) else { return }
+        pendingHibernateSwap = nil
+        pendingSwitchFilename = filename
+        askGuestToPowerOff()
+    }
+
+    /// Hibernate-swap to another guest: quiesce the running guest first
+    /// (writeback, suspend, RAM hibernation on device) and switch only
+    /// when its storage is confirmed settled, recording how long each
+    /// leg took. The hibernated RAM belongs to the live run, so the
+    /// guest is resumed to power off cleanly; what survives is its disk
+    /// state, not a resident second guest. A quiesce that does not
+    /// settle refuses the swap and leaves the guest running.
+    func requestHibernateSwitch(filename: String) {
+        guard validateSwitch(filename: filename),
+            PendingHibernateSwap.isValidPair(
+                from: runningGuestName, to: filename
+            ),
+            let from = runningGuestName
+        else { return }
+        let pending = PendingHibernateSwap(
+            fromFilename: from, toFilename: filename, startedAt: Date()
+        )
+        pendingHibernateSwap = pending
+        GuestPersistence.shared.hibernateForSwap { [weak self] settle, elapsed in
+            guard let self, self.pendingHibernateSwap == pending else {
+                return
+            }
+            guard settle.isSettled, settle.suspension == .suspended else {
+                self.pendingHibernateSwap = nil
+                self.switchRefusal =
+                    "Hibernate-swap stopped before switching: "
+                    + settle.logLine(reason: "hibernate-swap")
+                    + ". The guest is still running."
+                return
+            }
+            var pending = pending
+            pending.hibernateSeconds = elapsed
+            pending.powerOffStartedAt = Date()
+            self.pendingHibernateSwap = pending
+            self.pendingSwitchFilename = filename
+            self.askGuestToPowerOff()
+        }
+    }
+
+    /// Whether a switch to `filename` may be asked for at all, saying
+    /// why not where the person can see it.
+    private func validateSwitch(filename: String) -> Bool {
+        guard phase == .running, filename != runningGuestName else {
+            return false
+        }
         guard let selection = RootfsImage.selection(named: filename) else {
             switchRefusal = "\(filename) is not in Documents."
-            return
+            return false
         }
         guard selection.flavor == loadedFlavor else {
             switchRefusal = crossFlavorMessage
-            return
+            return false
         }
-        pendingSwitchFilename = filename
+        return true
+    }
+
+    private func askGuestToPowerOff() {
         GuestSpecialKey.power.press()
         // Serial-console guests (Alpine/busybox init, no acpid) ignore
         // the power key entirely, so also ask the shell directly.
@@ -1527,12 +1591,30 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
                 stopRequested = false
                 bootMenuVisible = false
                 approveBoot(filename: pending)
+                // A hibernate-swap counts only once the second guest's
+                // run has actually started; its legs are the Tier 2
+                // measurement the roadmap asks for.
+                if phase == .running,
+                    let swap = pendingHibernateSwap,
+                    swap.toFilename == pending,
+                    let record = swap.completed(at: Date())
+                {
+                    lastHibernateSwap = record
+                    HibernateSwapStore.save(record)
+                    print("Kernarium: \(record.summary)")
+                }
+                pendingHibernateSwap = nil
             } else {
+                pendingHibernateSwap = nil
                 switchRefusal =
                     "The guest did not power off cleanly (result \(result)), so Kernarium "
                     + "cannot switch in this process. Relaunch to boot "
                     + "\(pending)."
             }
+        } else {
+            // The guest ended before a hibernate-swap asked it to power
+            // off; there is no swap left to complete.
+            pendingHibernateSwap = nil
         }
         updateStylus()
         UIApplication.shared.isIdleTimerDisabled = false
