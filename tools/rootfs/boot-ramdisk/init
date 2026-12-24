@@ -652,7 +652,10 @@ tree_has_program() {
 # signal $2 to PID 1. The command checks what PID 1 is first: once
 # the guest installs a real init (apt install systemd-sysv), the
 # real command it brings must win over this helper, which stays in
-# the upper layer.
+# the upper layer. PID 1's comm is kernarium-init, not sh: the
+# kernel names a script process after the script it exec'd, not
+# after its interpreter, so matching only shell names sent every
+# poweroff to a /usr/sbin/poweroff the image does not carry.
 install_power_helper() {
 	local name=$1 signal=$2
 	tree_has_program /newroot "/sbin/$name" && return 0
@@ -663,8 +666,14 @@ install_power_helper() {
 			'# Installed by Kernarium for a guest with no init of its own.'
 		printf '%s\n' 'read -r comm </proc/1/comm 2>/dev/null || comm='
 		printf '%s\n' 'case "$comm" in'
-		printf '%s\n' 'sh | dash | bash | ash) ;;'
-		printf '*) exec /usr/sbin/%s "$@" ;;\n' "$name"
+		printf '%s\n' 'kernarium-init | sh | dash | bash | ash) ;;'
+		printf '*) [ -x /usr/sbin/%s ] && exec /usr/sbin/%s "$@"\n' \
+			"$name" "$name"
+		printf '   [ -x /sbin/%s ] && exec /sbin/%s "$@"\n' \
+			"$name" "$name"
+		printf '   echo "%s: no real %s command; PID 1 is ${comm:-unknown}" >&2\n' \
+			"$name" "$name"
+		printf '%s\n' '   exit 1 ;;'
 		printf '%s\n' 'esac'
 		if [ "$name" = shutdown ]; then
 			printf '%s\n' 'case " $* " in'
