@@ -68,6 +68,76 @@ struct BootMenuView: View {
     @State private var deleteTarget: BootMenuEntry?
     @State private var errorMessage: String?
     @State private var settingsTarget: BootMenuEntry?
+    @State private var snapshotsTarget: BootMenuEntry?
+    @State private var searchText = ""
+    @State private var sortMode: SortMode = .name
+    @State private var guestSettings: [String: GuestSettings] = [:]
+    @State private var busy = false
+
+    enum SortMode: String, CaseIterable, Identifiable {
+        case name = "Name"
+        case recentlyBooted = "Recently booted"
+        case recentlyModified = "Recently modified"
+        case size = "Size"
+        var id: String { rawValue }
+    }
+
+    private var visibleGuests: [BootMenuEntry] {
+        let query = searchText.trimmingCharacters(in: .whitespaces)
+        let guests = entries.filter(\.isBootable).filter {
+            query.isEmpty
+                || $0.name.localizedCaseInsensitiveContains(query)
+        }
+        return guests.sorted { first, second in
+            let firstPinned = guestSettings[first.name]?.pinned ?? false
+            let secondPinned = guestSettings[second.name]?.pinned ?? false
+            if firstPinned != secondPinned { return firstPinned }
+            switch sortMode {
+            case .name:
+                return first.name.localizedStandardCompare(second.name)
+                    == .orderedAscending
+            case .recentlyBooted:
+                let firstDate = guestSettings[first.name]?.lastBootedAt
+                    ?? .distantPast
+                let secondDate = guestSettings[second.name]?.lastBootedAt
+                    ?? .distantPast
+                if firstDate != secondDate { return firstDate > secondDate }
+                return first.name.localizedStandardCompare(second.name)
+                    == .orderedAscending
+            case .recentlyModified:
+                let firstDate = first.modified ?? .distantPast
+                let secondDate = second.modified ?? .distantPast
+                if firstDate != secondDate { return firstDate > secondDate }
+                return first.name.localizedStandardCompare(second.name)
+                    == .orderedAscending
+            case .size:
+                if first.sizeBytes != second.sizeBytes {
+                    return first.sizeBytes > second.sizeBytes
+                }
+                return first.name.localizedStandardCompare(second.name)
+                    == .orderedAscending
+            }
+        }
+    }
+
+    private var storageSummary: String {
+        let guests = entries.reduce(Int64(0)) { $0 + $1.sizeBytes }
+        let snapshots = GuestSnapshots.totalSizeBytes(documents: documents)
+        var parts = [
+            "Guests and overlays "
+                + ByteCountFormatter.string(
+                    fromByteCount: guests, countStyle: .file),
+            "snapshots "
+                + ByteCountFormatter.string(
+                    fromByteCount: snapshots, countStyle: .file),
+        ]
+        if let free = GuestSnapshots.availableBytes(documents: documents) {
+            parts.append(
+                ByteCountFormatter.string(
+                    fromByteCount: free, countStyle: .file) + " free")
+        }
+        return parts.joined(separator: " · ")
+    }
 
     private let documents = RootfsImage.documentsDirectory
     private let defaults = UserDefaults.standard
@@ -86,14 +156,21 @@ struct BootMenuView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Guests") {
+                Section {
                     if entries.filter(\.isBootable).isEmpty {
                         Text(Self.emptyGuestsMessage)
                             .foregroundStyle(.secondary)
+                    } else if visibleGuests.isEmpty {
+                        Text("No guests match the search.")
+                            .foregroundStyle(.secondary)
                     }
-                    ForEach(entries.filter(\.isBootable)) { entry in
+                    ForEach(visibleGuests) { entry in
                         row(entry)
                     }
+                } header: {
+                    Text("Guests")
+                } footer: {
+                    Text(storageSummary)
                 }
                 if entries.contains(where: { !$0.isBootable }) {
                     Section("Overlay disks") {
@@ -127,7 +204,20 @@ struct BootMenuView: View {
                 }
             }
             .navigationTitle("Boot menu")
+            .searchable(text: $searchText, prompt: "Search guests")
             .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Menu {
+                        Picker("Sort by", selection: $sortMode) {
+                            ForEach(SortMode.allCases) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down")
+                    }
+                    .accessibilityLabel("Sort guests")
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         reload()
@@ -189,6 +279,11 @@ struct BootMenuView: View {
         .sheet(item: $settingsTarget) { entry in
             GuestSettingsSheet(entry: entry, defaults: defaults)
         }
+        .sheet(item: $snapshotsTarget) { entry in
+            GuestSnapshotsSheet(
+                entry: entry, isRunning: entry.name == runningFilename
+            )
+        }
     }
 
     @ViewBuilder
@@ -204,6 +299,11 @@ struct BootMenuView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            if guestSettings[entry.name]?.pinned == true {
+                Image(systemName: "pin.fill")
+                    .foregroundStyle(.orange)
+                    .accessibilityLabel("Pinned")
+            }
             if entry.name == activeFilename {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundStyle(.green)
@@ -226,6 +326,20 @@ struct BootMenuView: View {
         .contentShape(Rectangle())
         .onTapGesture {
             if entry.isBootable { setActive(entry.name) }
+        }
+        .swipeActions(edge: .leading) {
+            if entry.isBootable {
+                Button {
+                    togglePinned(entry)
+                } label: {
+                    Label(
+                        guestSettings[entry.name]?.pinned == true
+                            ? "Unpin" : "Pin",
+                        systemImage: "pin"
+                    )
+                }
+                .tint(.orange)
+            }
         }
         .swipeActions(edge: .trailing) {
             Button(role: .destructive) {
@@ -266,6 +380,31 @@ struct BootMenuView: View {
                 } label: {
                     Label("Guest settings", systemImage: "gearshape")
                 }
+                Button {
+                    togglePinned(entry)
+                } label: {
+                    Label(
+                        guestSettings[entry.name]?.pinned == true
+                            ? "Unpin" : "Pin",
+                        systemImage: "pin"
+                    )
+                }
+                if entry.kind != .bundle {
+                    Button {
+                        snapshotsTarget = entry
+                    } label: {
+                        Label(
+                            "Snapshots…",
+                            systemImage: "clock.arrow.circlepath"
+                        )
+                    }
+                }
+                Button {
+                    duplicate(entry)
+                } label: {
+                    Label("Duplicate", systemImage: "plus.square.on.square")
+                }
+                .disabled(busy || entry.name == runningFilename)
             }
             Button(role: .destructive) {
                 deleteTarget = entry
@@ -297,6 +436,73 @@ struct BootMenuView: View {
         activeFilename = configuration.rootfsFilename
         autoBootLast = configuration.autoBootLast
         entries = Self.entries(in: documents)
+        guestSettings = GuestSettings.all(defaults: defaults)
+    }
+
+    private func togglePinned(_ entry: BootMenuEntry) {
+        var settings = GuestSettings.load(
+            filename: entry.name, defaults: defaults
+        )
+        settings.pinned.toggle()
+        settings.save(filename: entry.name, defaults: defaults)
+        reload()
+    }
+
+    /// Clones a guest with its overlay and settings under a fresh name.
+    /// Refused for the running guest, whose overlay is open.
+    private func duplicate(_ entry: BootMenuEntry) {
+        guard entry.name != runningFilename, !busy else { return }
+        let documents = documents
+        let defaults = defaults
+        busy = true
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    let manager = FileManager.default
+                    let base = RootfsImage.guestBaseName(
+                        forFilename: entry.name
+                    )
+                    let suffix = String(entry.name.dropFirst(base.count))
+                    var candidate = base + "-copy" + suffix
+                    var counter = 2
+                    while manager.fileExists(
+                        atPath: documents.appendingPathComponent(candidate).path
+                    ) {
+                        candidate = base + "-copy\(counter)" + suffix
+                        counter += 1
+                    }
+                    try manager.copyItem(
+                        at: documents.appendingPathComponent(entry.name),
+                        to: documents.appendingPathComponent(candidate)
+                    )
+                    if entry.kind != .bundle {
+                        let overlay = documents.appendingPathComponent(
+                            OverlayDisk.filename(forRootfs: entry.name)
+                        )
+                        if manager.fileExists(atPath: overlay.path) {
+                            try manager.copyItem(
+                                at: overlay,
+                                to: documents.appendingPathComponent(
+                                    OverlayDisk.filename(
+                                        forRootfs: candidate
+                                    )
+                                )
+                            )
+                        }
+                    }
+                    var settings = GuestSettings.load(
+                        filename: entry.name, defaults: defaults
+                    )
+                    settings.autoBoot = false
+                    settings.lastBootedAt = nil
+                    settings.save(filename: candidate, defaults: defaults)
+                }.value
+                reload()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
     }
 
     static func entries(
@@ -390,6 +596,9 @@ struct BootMenuView: View {
             }
             if activeFilename == target.name { setActive(newName) }
             GuestSettings.rename(from: target.name, to: newName, defaults: defaults)
+            GuestSnapshots.renameGuest(
+                from: target.name, to: newName, documents: documents
+            )
             reload()
         } catch {
             errorMessage = error.localizedDescription

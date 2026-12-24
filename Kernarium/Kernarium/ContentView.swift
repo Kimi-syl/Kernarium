@@ -1135,8 +1135,10 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
             return
         }
         configuration.rootfsFilename = filename
-        configuration = GuestSettings.load(filename: filename)
-            .applied(to: configuration)
+        var guestSettings = GuestSettings.load(filename: filename)
+        guestSettings.lastBootedAt = Date()
+        guestSettings.save(filename: filename)
+        configuration = guestSettings.applied(to: configuration)
         configuration.save()
         missingRootfs = nil
         bootMenuVisible = false

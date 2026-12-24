@@ -12,6 +12,43 @@ struct GuestSettings: Codable, Equatable {
     var overlaySizeGiB: Int?
     var androidDiskSizeGiB: Int?
     var autoBoot = false
+    /// Pinned guests sort first in the boot menu library.
+    var pinned = false
+    /// When this guest last started booting, for library sorting.
+    var lastBootedAt: Date?
+
+    init(
+        guestMemoryMiB: Int? = nil,
+        overlaySizeGiB: Int? = nil,
+        androidDiskSizeGiB: Int? = nil,
+        autoBoot: Bool = false,
+        pinned: Bool = false,
+        lastBootedAt: Date? = nil
+    ) {
+        self.guestMemoryMiB = guestMemoryMiB
+        self.overlaySizeGiB = overlaySizeGiB
+        self.androidDiskSizeGiB = androidDiskSizeGiB
+        self.autoBoot = autoBoot
+        self.pinned = pinned
+        self.lastBootedAt = lastBootedAt
+    }
+
+    // Tolerant decoding: settings written before a field existed still load.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        guestMemoryMiB = try container.decodeIfPresent(
+            Int.self, forKey: .guestMemoryMiB)
+        overlaySizeGiB = try container.decodeIfPresent(
+            Int.self, forKey: .overlaySizeGiB)
+        androidDiskSizeGiB = try container.decodeIfPresent(
+            Int.self, forKey: .androidDiskSizeGiB)
+        autoBoot = try container.decodeIfPresent(
+            Bool.self, forKey: .autoBoot) ?? false
+        pinned = try container.decodeIfPresent(
+            Bool.self, forKey: .pinned) ?? false
+        lastBootedAt = try container.decodeIfPresent(
+            Date.self, forKey: .lastBootedAt)
+    }
 
     static let defaultsKey = "emulator.perGuestSettings.v1"
 

@@ -6,7 +6,7 @@
 - Boot-base rebuild
 
 ## Next
-- Snapshot/backup, guest library
+- Snapshot/backup, guest library (implemented: overlay snapshots with restore safety copy, search/sort/pin/duplicate, storage summary)
 - GPU/Steam tuning
 - Clipboard, resize, persistence polish
 
