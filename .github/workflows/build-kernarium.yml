@@ -25,10 +25,6 @@ permissions:
   contents: read
   actions: read
 
-concurrency:
-  group: build-kernarium
-  cancel-in-progress: false
-
 jobs:
   # The boot base carries the BusyBox applets guest /init unpacks
   # tar/docker archives with (tar/unxz/gunzip/mv/rmdir/sed/ip) and
