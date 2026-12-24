@@ -427,6 +427,49 @@ file_has_prefix() {
 	return 1
 }
 
+# Comment out inittab lines whose program the tree does not carry.
+# The Alpine docker image's inittab drives /sbin/openrc, which the
+# image does not install, so every boot printed "can't run
+# '/sbin/openrc'" for each sysinit/boot/default/shutdown line and
+# ran no services at all. A program that is a symlink in the tree
+# counts as present even when its absolute target dangles against
+# the ramdisk root. Idempotent, and a no-op rewrite is skipped, so
+# this also runs on cached guests unpacked before it existed.
+sanitize_inittab() {
+	local r=$1 line rest process prog changed=0
+	[ -f "$r/etc/inittab" ] && [ ! -L "$r/etc/inittab" ] || return 0
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+		'' | '#'*) ;;
+		*:*:*:*)
+			rest=${line#*:}
+			rest=${rest#*:}
+			process=${rest#*:}
+			prog=${process%% *}
+			prog=${prog#-}
+			case "$prog" in
+			/*)
+				if ! exists_in_tree "$r$prog"; then
+					line="#$line"
+					changed=1
+				fi
+				;;
+			esac
+			;;
+		esac
+		printf '%s\n' "$line"
+	done <"$r/etc/inittab" >"$r/etc/inittab.uml-fixup" || {
+		rm -f "$r/etc/inittab.uml-fixup"
+		echo "UML_BOOT_FIXUP_WARN:inittab-sanitize"
+		return 0
+	}
+	if [ "$changed" = 1 ]; then
+		cat "$r/etc/inittab.uml-fixup" >"$r/etc/inittab" ||
+			echo "UML_BOOT_FIXUP_WARN:inittab-sanitize"
+	fi
+	rm -f "$r/etc/inittab.uml-fixup"
+}
+
 # Container images ship no serial console login, a locked root, a
 # cloned machine identity and sometimes an fstab and resolver for a
 # network that is not here. Fix that once, at first unpack, guarded by
@@ -436,6 +479,7 @@ file_has_prefix() {
 # the starter images: the guest is the owner's own machine.
 fixup_container_rootfs() {
 	local r=$1 unit_dir agetty getty line rest field seen candidate
+	sanitize_inittab "$r"
 	# systemd: enable serial-getty on ttyS0 with root autologin.
 	unit_dir=
 	for candidate in usr/lib/systemd/system lib/systemd/system; do
@@ -671,6 +715,9 @@ unpack_archive_rootfs() {
 	fi
 	if [ "$existing" = "$identity" ] && tree_has_init /state/upper; then
 		rm -f "$in_progress"
+		# Guests unpacked before inittab sanitising existed keep
+		# their state; only the dead lines are commented out.
+		sanitize_inittab /state/upper
 		echo "UML_BOOT_TAR_CACHED:$identity"
 		return 0
 	fi
@@ -824,17 +871,28 @@ esac
 if [ -d /payload ]; then
 	install_payload /payload /newroot
 fi
-if [ "$upper" != none ]; then
-	for layer in lower state; do
-		mkdir -p "/newroot/.uml-$layer" &&
-			mount -o move "/$layer" "/newroot/.uml-$layer" ||
-			fail "cannot move /$layer into the new root"
+# Everything that redirects through /dev/null runs before the devtmpfs
+# move below: once /dev moves into the new root, the ramdisk /dev has
+# no null node, every 2>/dev/null fails, and ash skips the command --
+# which silently dropped the container helper install, the resize
+# agent and the inittab TERM rewrite, and printed "can't open
+# /dev/null" on the console.
+# Tier 1 containers: install the in-guest helper so every Linux guest can
+# run a second rootfs in namespaces without a second kernel. /usr/bin as
+# well as /usr/local/bin: a serial shell that is not a login shell (the
+# getty line above) inherits init's PATH, which need not name
+# /usr/local/bin, so the documented command must resolve either way.
+# Best effort: a read-only direct root must not stop boot.
+if [ -f /bin/kernarium-container ]; then
+	for bindir in usr/local/bin usr/bin; do
+		mkdir -p "/newroot/$bindir" 2>/dev/null &&
+			cp -f /bin/kernarium-container \
+				"/newroot/$bindir/kernarium-container" 2>/dev/null &&
+			chmod 0755 "/newroot/$bindir/kernarium-container" \
+				2>/dev/null || true
 	done
+	mkdir -p /newroot/var/lib/kernarium-containers 2>/dev/null || true
 fi
-for filesystem in dev proc sys; do
-	mount -o move "/$filesystem" "/newroot/$filesystem" ||
-		fail "cannot move /$filesystem into the new root"
-done
 # Console auto-resize agent, when the payload carried one. Started here,
 # before switch_root, so every image gets it without its own init having
 # to know; it listens on vsock and applies TIOCSWINSZ to the console tty.
@@ -844,15 +902,30 @@ if [ -x /bin/kernarium-resize-agent ]; then
 elif [ -x /newroot/usr/local/libexec/kernarium-resize-agent ]; then
 	/newroot/usr/local/libexec/kernarium-resize-agent </dev/null >/dev/null 2>&1 &
 fi
-# Tier 1 containers: install the in-guest helper so every Linux guest can
-# run a second rootfs in namespaces without a second kernel. Best effort:
-# a read-only direct root or a missing /usr/local/bin must not stop boot.
-if [ -f /bin/kernarium-container ]; then
-	mkdir -p /newroot/usr/local/bin /newroot/var/lib/kernarium-containers 2>/dev/null &&
-		cp -f /bin/kernarium-container \
-			/newroot/usr/local/bin/kernarium-container 2>/dev/null &&
-		chmod 0755 /newroot/usr/local/bin/kernarium-container 2>/dev/null || true
+# Images with their own vt100 getty (Alpine) override TERM in inittab;
+# rewrite it in the overlay upper so F-keys work. Best effort only.
+if [ -f /newroot/etc/inittab ] && [ ! -L /newroot/etc/inittab ]; then
+	sed -i "s/vt100/$term/g; s/xterm-256color/$term/g" /newroot/etc/inittab 2>/dev/null || true
 fi
+if [ "$upper" != none ]; then
+	for layer in lower state; do
+		mkdir -p "/newroot/.uml-$layer" &&
+			mount -o move "/$layer" "/newroot/.uml-$layer" ||
+			fail "cannot move /$layer into the new root"
+	done
+fi
+for filesystem in dev proc sys; do
+	# A container tree can carry /dev as a symlink or a plain file;
+	# the moved devtmpfs needs a real directory to land on, and the
+	# guest needs the nodes it brings (/dev/null included).
+	if [ ! -d "/newroot/$filesystem" ] || [ -L "/newroot/$filesystem" ]; then
+		rm -rf "/newroot/$filesystem" &&
+			mkdir -p "/newroot/$filesystem" ||
+			fail "cannot create /$filesystem in the new root"
+	fi
+	mount -o move "/$filesystem" "/newroot/$filesystem" ||
+		fail "cannot move /$filesystem into the new root"
+done
 echo "UML_BOOT_SWITCH_ROOT:$entry"
 # The host console is Ghostty (xterm-256color). Getty lines this init
 # writes say so; images with their own vt100 getty inherit this TERM
@@ -860,9 +933,8 @@ echo "UML_BOOT_SWITCH_ROOT:$entry"
 # encode as the terminal expects (htop F10 on Alpine).
 TERM=$term
 export TERM
-# Images with their own vt100 getty (Alpine) override TERM in inittab;
-# rewrite it in the overlay upper so F-keys work. Best effort only.
-if [ -f /newroot/etc/inittab ] && [ ! -L /newroot/etc/inittab ]; then
-	sed -i "s/vt100/$term/g; s/xterm-256color/$term/g" /newroot/etc/inittab 2>/dev/null || true
-fi
+# The guest init and any non-login serial shell inherit this PATH;
+# name the directories the helper and ordinary tools live in.
+PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin
+export PATH
 exec switch_root /newroot "$entry"
