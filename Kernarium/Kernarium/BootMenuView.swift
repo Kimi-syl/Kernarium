@@ -17,8 +17,16 @@ struct BootMenuEntry: Identifiable, Equatable {
 
     let name: String
     let kind: Kind
+    /// Logical (virtual) size: a sparse overlay reports its full disk
+    /// size here even where nothing has been written.
     let sizeBytes: Int64
+    /// Bytes actually allocated on the host volume; what deleting the
+    /// entry would give back. Defaults to the logical size for entries
+    /// constructed without a filesystem measurement.
+    var allocatedSizeBytes: Int64? = nil
     let modified: Date?
+
+    var onDiskBytes: Int64 { allocatedSizeBytes ?? sizeBytes }
 
     var id: String { name }
     var isBootable: Bool { kind != .overlay }
@@ -34,9 +42,20 @@ struct BootMenuEntry: Identifiable, Equatable {
     }
 
     var detail: String {
-        let size = ByteCountFormatter.string(
-            fromByteCount: sizeBytes, countStyle: .file
+        let onDisk = ByteCountFormatter.string(
+            fromByteCount: onDiskBytes, countStyle: .file
         )
+        // Sparse disks (overlays, converted raw images) allocate far
+        // less than their virtual size; show both so the real usage
+        // is not mistaken for the guest's disk capacity.
+        let size =
+            if sizeBytes > onDiskBytes + 1_048_576 {
+                "\(onDisk) on disk of "
+                    + ByteCountFormatter.string(
+                        fromByteCount: sizeBytes, countStyle: .file)
+            } else {
+                "\(onDisk) on disk"
+            }
         let kindName =
             switch kind {
             case .image: "Linux image"
@@ -48,6 +67,61 @@ struct BootMenuEntry: Identifiable, Equatable {
         guard let modified else { return "\(kindName) · \(size)" }
         let date = modified.formatted(date: .abbreviated, time: .shortened)
         return "\(kindName) · \(size) · \(date)"
+    }
+}
+
+/// Real host-volume usage of a guest file or bundle directory.
+/// Allocated bytes come from `totalFileAllocatedSize` (falling back to
+/// `fileAllocatedSize`), so sparse holes in overlay disks and
+/// converted images count as the nothing they occupy, unlike the
+/// logical file size. Directories (Android bundles) are summed
+/// recursively. APFS clones share blocks, so a snapshot cloned from
+/// an overlay can overstate the pair's combined usage until either
+/// copy is written.
+enum DiskUsage {
+    struct Measurement: Equatable {
+        var logicalBytes: Int64 = 0
+        var allocatedBytes: Int64 = 0
+    }
+
+    static func measure(
+        _ url: URL, fileManager: FileManager = .default
+    ) -> Measurement {
+        let keys: Set<URLResourceKey> = [
+            .isRegularFileKey, .isDirectoryKey, .fileSizeKey,
+            .fileAllocatedSizeKey, .totalFileAllocatedSizeKey,
+        ]
+        var total = Measurement()
+        func add(_ item: URL) {
+            guard let values = try? item.resourceValues(forKeys: keys)
+            else { return }
+            if values.isDirectory == true { return }
+            total.logicalBytes += Int64(values.fileSize ?? 0)
+            total.allocatedBytes += Int64(
+                values.totalFileAllocatedSize
+                    ?? values.fileAllocatedSize
+                    ?? values.fileSize
+                    ?? 0
+            )
+        }
+        let root = try? url.resourceValues(forKeys: keys)
+        if root?.isDirectory == true {
+            if let enumerator = fileManager.enumerator(
+                at: url, includingPropertiesForKeys: Array(keys),
+                options: [.skipsHiddenFiles]
+            ) {
+                for case let item as URL in enumerator { add(item) }
+            }
+        } else {
+            add(url)
+        }
+        return total
+    }
+
+    static func allocatedBytes(
+        _ url: URL, fileManager: FileManager = .default
+    ) -> Int64 {
+        measure(url, fileManager: fileManager).allocatedBytes
     }
 }
 
@@ -127,8 +201,8 @@ struct BootMenuView: View {
                 return first.name.localizedStandardCompare(second.name)
                     == .orderedAscending
             case .size:
-                if first.sizeBytes != second.sizeBytes {
-                    return first.sizeBytes > second.sizeBytes
+                if first.onDiskBytes != second.onDiskBytes {
+                    return first.onDiskBytes > second.onDiskBytes
                 }
                 return first.name.localizedStandardCompare(second.name)
                     == .orderedAscending
@@ -137,10 +211,10 @@ struct BootMenuView: View {
     }
 
     private var storageSummary: String {
-        let guests = entries.reduce(Int64(0)) { $0 + $1.sizeBytes }
+        let guests = entries.reduce(Int64(0)) { $0 + $1.onDiskBytes }
         let snapshots = GuestSnapshots.totalSizeBytes(documents: documents)
         var parts = [
-            "Guests and overlays "
+            "Guests and overlays on disk "
                 + ByteCountFormatter.string(
                     fromByteCount: guests, countStyle: .file),
             "snapshots "
@@ -695,10 +769,12 @@ struct BootMenuView: View {
             } else {
                 return nil
             }
+            let usage = DiskUsage.measure(url, fileManager: fileManager)
             return BootMenuEntry(
                 name: name,
                 kind: kind,
-                sizeBytes: Int64(values?.fileSize ?? 0),
+                sizeBytes: usage.logicalBytes,
+                allocatedSizeBytes: usage.allocatedBytes,
                 modified: values?.contentModificationDate
             )
         }.sorted {

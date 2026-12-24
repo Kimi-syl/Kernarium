@@ -82,10 +82,19 @@ enum GuestSnapshots {
         all(documents: documents).filter { $0.guestFilename == guestFilename }
     }
 
+    /// Real on-disk usage of the snapshot files, measured now rather
+    /// than trusting the index: sparse overlays allocate far less
+    /// than their virtual size, and older indexes recorded that
+    /// virtual size.
     static func totalSizeBytes(
         documents: URL = RootfsImage.documentsDirectory
     ) -> Int64 {
-        all(documents: documents).reduce(0) { $0 + $1.sizeBytes }
+        all(documents: documents).reduce(0) { total, snapshot in
+            let url = fileURL(snapshot, documents: documents)
+            guard FileManager.default.fileExists(atPath: url.path)
+            else { return total }
+            return total + DiskUsage.allocatedBytes(url)
+        }
     }
 
     static func fileURL(
@@ -110,7 +119,7 @@ enum GuestSnapshots {
         guard manager.fileExists(atPath: overlay.path) else {
             throw GuestSnapshotError.noOverlay(guestFilename)
         }
-        let size = fileSize(overlay)
+        let size = DiskUsage.allocatedBytes(overlay)
         if let available = availableBytes(documents: documents),
             available < size
         {
@@ -215,12 +224,6 @@ enum GuestSnapshots {
         return values?.volumeAvailableCapacityForImportantUsage
     }
 
-    private static func fileSize(_ url: URL) -> Int64 {
-        let attributes = try? FileManager.default.attributesOfItem(
-            atPath: url.path
-        )
-        return (attributes?[.size] as? NSNumber)?.int64Value ?? 0
-    }
 
     private static func store(
         _ snapshots: [GuestSnapshot], documents: URL

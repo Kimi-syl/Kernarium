@@ -6,7 +6,7 @@
 - Boot-base rebuild
 
 ## Next
-- Snapshot/backup, guest library (implemented: overlay snapshots with restore safety copy, search/sort/pin/duplicate, storage summary)
+- Snapshot/backup, guest library (implemented: overlay snapshots with restore safety copy, search/sort/pin/duplicate, storage summary with real allocated on-disk usage, sparse virtual size shown as capacity)
 - GPU/Steam tuning (implemented: 256 MiB Mesa shader cache, Gaming preset in Settings)
 - Clipboard, resize, persistence polish (implemented: selection Copy, capped pending console output, partial-write resize forwarding, overlay fsync on grow)
 

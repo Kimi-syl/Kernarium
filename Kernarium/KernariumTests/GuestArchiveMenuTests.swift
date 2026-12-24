@@ -141,6 +141,26 @@ struct GuestArchiveMenuTests {
     }
 
     @Test
+    func sparseEntryShowsRealOnDiskUsage() {
+        // An 8 GiB overlay with 100 MiB written must not read as 8 GiB
+        // used; the virtual size stays as the capacity after "of".
+        let overlay = BootMenuEntry(
+            name: "debian.overlay.ext4", kind: .overlay,
+            sizeBytes: 8 * 1024 * 1024 * 1024,
+            allocatedSizeBytes: 100 * 1024 * 1024, modified: nil
+        )
+        #expect(overlay.onDiskBytes == 100 * 1024 * 1024)
+        #expect(overlay.detail.contains("on disk of"))
+        let plain = BootMenuEntry(
+            name: "alpine.ext4", kind: .image, sizeBytes: 1024,
+            modified: nil
+        )
+        #expect(plain.onDiskBytes == 1024)
+        #expect(plain.detail.contains("on disk"))
+        #expect(!plain.detail.contains("on disk of"))
+    }
+
+    @Test
     func enumerationAndMenuListArchiveGuestsOnly() throws {
         let manager = FileManager.default
         let directory = try makeScratchDirectory("archive-guests")
