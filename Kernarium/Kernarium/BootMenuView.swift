@@ -81,6 +81,7 @@ struct BootMenuView: View {
     @State private var errorMessage: String?
     @State private var settingsTarget: BootMenuEntry?
     @State private var snapshotsTarget: BootMenuEntry?
+    @State private var containersPresented = false
     @State private var searchText = ""
     @State private var sortMode: SortMode = .name
     @State private var guestSettings: [String: GuestSettings] = [:]
@@ -231,6 +232,26 @@ struct BootMenuView: View {
                         }
                     }
                 }
+                JitBootMenuSection()
+                Section {
+                    Button {
+                        containersPresented = true
+                    } label: {
+                        Label(
+                            "Containers inside the guest…",
+                            systemImage: "shippingbox"
+                        )
+                    }
+                    .accessibilityIdentifier("bootMenuContainersButton")
+                } header: {
+                    Text("Second system")
+                } footer: {
+                    Text(
+                        "Run another rootfs inside the guest in "
+                            + "namespaces, at native kernel speed, "
+                            + "instead of booting a second kernel."
+                    )
+                }
                 Section("Docker image") {
                     DockerPullView { filename in
                         reload()
@@ -329,6 +350,9 @@ struct BootMenuView: View {
         }
         .sheet(item: $settingsTarget) { entry in
             GuestSettingsSheet(entry: entry, defaults: defaults)
+        }
+        .sheet(isPresented: $containersPresented) {
+            ContainersSheet()
         }
         .sheet(item: $snapshotsTarget) { entry in
             GuestSnapshotsSheet(

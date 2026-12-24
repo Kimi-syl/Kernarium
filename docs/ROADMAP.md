@@ -11,4 +11,5 @@
 - Clipboard, resize, persistence polish
 
 ## Later
-- Dual guest research ([research](dual-running-and-native-performance.md): containers and hibernate-swap first, two live kernels is a redesign), app distribution
+- Tier 1 containers inside the guest (implemented: `kernarium-container` helper installed by boot /init, boot-menu Containers sheet; needs rebuilt boot base), JIT stated per start with visible on/off badge (implemented; was silently gadgets)
+- Dual guest research ([research](dual-running-and-native-performance.md): hibernate-swap next, two live kernels is a redesign), app distribution

@@ -1,0 +1,163 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Tier 1 dual-running: many systems inside one guest. The Kernarium kernel
+# carries namespaces, cgroups, overlayfs and veth, so a second distribution
+# rarely needs a second kernel: it runs here, at native kernel speed, sharing
+# the guest's RAM instead of splitting it.
+#
+#   kernarium-container run [--net=host|none] [--memory=512M] <rootfs> [cmd...]
+#   kernarium-container shell <rootfs>
+#   kernarium-container unpack <archive.tar[.gz|.xz]> <dir>
+#   kernarium-container list [dir]
+#
+# <rootfs> is a directory holding a root filesystem (etc/, usr/, bin/ ...),
+# e.g. an unpacked LXC/Docker export under /var/lib/kernarium-containers/.
+# The container gets its own mount, PID, UTS and IPC namespaces and a fresh
+# /proc, /sys and /dev; networking stays the guest's (NAT) unless --net=none.
+set -eu
+
+containers_dir=${KERNARIUM_CONTAINERS:-/var/lib/kernarium-containers}
+
+die() { printf 'kernarium-container: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+	cat <<'EOF'
+Usage:
+  kernarium-container run [--net=host|none] [--memory=512M] <rootfs> [cmd...]
+  kernarium-container shell <rootfs>
+  kernarium-container unpack <archive.tar[.gz|.xz]> <dir>
+  kernarium-container list [dir]
+
+Runs a second root filesystem inside this guest with its own mount, PID,
+UTS and IPC namespaces. Default command is /bin/sh. Networking is the
+guest's unless --net=none. --memory caps the container with cgroup v2
+where the guest mounts it.
+EOF
+}
+
+# Resolve a name under the containers directory, or a path as given.
+resolve_rootfs() {
+	case "$1" in
+	*/*) printf '%s\n' "$1" ;;
+	*) printf '%s/%s\n' "$containers_dir" "$1" ;;
+	esac
+}
+
+check_rootfs() {
+	[ -d "$1" ] || die "no such rootfs directory: $1 (try: kernarium-container list)"
+	[ -e "$1/bin/sh" ] || [ -e "$1/usr/bin/sh" ] ||
+		die "$1 does not look like a rootfs (no bin/sh)"
+}
+
+cmd_unpack() {
+	[ $# -eq 2 ] || { usage >&2; exit 2; }
+	archive=$1
+	dest=$(resolve_rootfs "$2")
+	[ -f "$archive" ] || die "no such archive: $archive"
+	[ ! -e "$dest" ] || die "$dest already exists"
+	mkdir -p "$dest"
+	# LXC exports wrap the tree in rootfs/; hoist it after unpacking.
+	tar -xf "$archive" -C "$dest" || die "cannot unpack $archive"
+	if [ ! -e "$dest/bin/sh" ] && [ -e "$dest/rootfs/bin/sh" ]; then
+		for entry in "$dest/rootfs"/* "$dest/rootfs"/.[!.]*; do
+			[ -e "$entry" ] || continue
+			mv "$entry" "$dest/"
+		done
+		rmdir "$dest/rootfs" 2>/dev/null || true
+		rm -rf "$dest/metadata.yaml" "$dest/templates"
+	fi
+	check_rootfs "$dest"
+	printf 'kernarium-container: %s ready\n' "$dest"
+}
+
+cmd_list() {
+	dir=${1:-$containers_dir}
+	[ -d "$dir" ] || { printf 'no containers in %s yet\n' "$dir"; return 0; }
+	found=0
+	for entry in "$dir"/*; do
+		[ -d "$entry" ] || continue
+		[ -e "$entry/bin/sh" ] || [ -e "$entry/usr/bin/sh" ] || continue
+		printf '%s\n' "${entry##*/}"
+		found=1
+	done
+	[ "$found" = 1 ] || printf 'no containers in %s yet\n' "$dir"
+}
+
+cmd_run() {
+	net=host
+	memory=
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--net=host | --net=none) net=${1#--net=} ;;
+		--memory=*) memory=${1#--memory=} ;;
+		--) shift; break ;;
+		-*) die "unknown option: $1" ;;
+		*) break ;;
+		esac
+		shift
+	done
+	[ $# -ge 1 ] || { usage >&2; exit 2; }
+	rootfs=$(resolve_rootfs "$1")
+	shift
+	check_rootfs "$rootfs"
+	[ "$(id -u)" = 0 ] || die "must run as root in the guest"
+	command -v unshare >/dev/null 2>&1 ||
+		die "unshare is missing (install util-linux, or busybox with unshare)"
+	[ $# -ge 1 ] || set -- /bin/sh
+
+	# Optional cgroup v2 memory cap. Best effort: a guest without a
+	# writable cgroup2 mount still runs the container uncapped.
+	cgroup=
+	if [ -n "$memory" ]; then
+		if [ -w /sys/fs/cgroup/cgroup.procs ] || mount -t cgroup2 none /sys/fs/cgroup 2>/dev/null; then
+			cgroup=/sys/fs/cgroup/kernarium-container-$$
+			if mkdir "$cgroup" 2>/dev/null &&
+				printf '%s\n' "$memory" >"$cgroup/memory.max" 2>/dev/null; then
+				printf '%s\n' "$$" >"$cgroup/cgroup.procs" 2>/dev/null || cgroup=
+			else
+				cgroup=
+				printf 'kernarium-container: memory cap unavailable, running uncapped\n' >&2
+			fi
+		else
+			printf 'kernarium-container: cgroup v2 unavailable, running uncapped\n' >&2
+		fi
+	fi
+
+	hostname_name=$(basename "$rootfs")
+	export KERNARIUM_CONTAINER=$hostname_name
+	# The inner shell sets up the container's own /proc, /sys and /dev
+	# after chroot, then execs the command as PID 1 of the namespace.
+	# --fork is required with --pid so the command is the namespace init.
+	set -- unshare --mount --pid --fork --uts --ipc \
+		sh -c '
+			rootfs=$1; name=$2; shift 2
+			hostname "$name" 2>/dev/null || true
+			mount --make-rprivate / 2>/dev/null || true
+			exec chroot "$rootfs" /bin/sh -c "
+				mount -t proc proc /proc 2>/dev/null || true
+				mount -t sysfs sysfs /sys 2>/dev/null || true
+				mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+				mount -t tmpfs tmpfs /run 2>/dev/null || true
+				exec \"\$@\"
+			" kernarium-container "$@"
+		' kernarium-container "$rootfs" "$hostname_name" "$@"
+	if [ "$net" = none ]; then
+		# Insert --net after unshare: rebuild argv with it.
+		shift
+		set -- unshare --net "$@"
+	fi
+	exec "$@"
+}
+
+case "${1:-}" in
+run) shift; cmd_run "$@" ;;
+shell)
+	shift
+	[ $# -eq 1 ] || { usage >&2; exit 2; }
+	cmd_run "$1" /bin/sh
+	;;
+unpack) shift; cmd_unpack "$@" ;;
+list) shift; cmd_list "$@" ;;
+-h | --help | help | '') usage ;;
+*) die "unknown command: $1 (try --help)" ;;
+esac

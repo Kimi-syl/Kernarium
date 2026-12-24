@@ -114,6 +114,16 @@ struct ContentView: View {
                 }
             }
         }
+        .overlay(alignment: .topLeading) {
+            if launcher.phase == .running, !launcher.jitBadgeDismissed,
+                launcher.jitState != .unknown
+            {
+                JitBadge(state: launcher.jitState) {
+                    launcher.dismissJitBadge()
+                }
+                .padding()
+            }
+        }
         .sheet(isPresented: $switchMenuPresented) {
             BootMenuView(
                 boot: { filename in
@@ -938,7 +948,8 @@ private func runGuest(
     vCPUCount: UInt32,
     autoResizeGuest: Bool,
     gpuBudget: GPUBudgetParameters,
-    stylus: Bool
+    stylus: Bool,
+    engineStatement: UInt32
 ) -> Int32 {
     boot.withCPaths { paths in
         var request = kernarium_runtime_boot()
@@ -960,6 +971,10 @@ private func runGuest(
         request.android_data_disk_path = paths[2]
         request.android_release_path = paths[3]
         request.android_data_gib = boot.androidDataGiB
+        // 1 = JIT when prepared, 2 = gadgets (KERNARIUM_RUNTIME_ENGINE_);
+        // 0 would leave the engine to the environment, which resolves
+        // to gadgets even when JIT memory is ready.
+        request.use_jit = engineStatement
         return withUnsafePointer(to: &request) { pointer in
             kernarium_runtime_loader_run(view, pointer)
         }
@@ -1016,6 +1031,10 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
     /// A guest to boot as soon as the running one has powered off cleanly.
     private var pendingSwitchFilename: String?
     @Published private(set) var switchRefusal: String?
+    /// The engine the current run got, as `GuestJitState` says. A run
+    /// that fell back to gadgets shows the warning badge until tapped.
+    @Published private(set) var jitState = GuestJitState.unknown
+    @Published private(set) var jitBadgeDismissed = false
     /// The view and geometry of the last start, for starting the next
     /// guest without waiting for a layout.
     private var lastStart: (GuestMetalView, GuestDisplayGeometry)?
@@ -1157,6 +1176,16 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
     }
 
     func dismissSwitchRefusal() { switchRefusal = nil }
+
+    func dismissJitBadge() { jitBadgeDismissed = true }
+
+    /// The worker thread's JIT preparation answer, published for the
+    /// badge. A fresh run shows its badge again.
+    func jitPrepared(answer: Int32) {
+        jitState = GuestJitState(prepareAnswer: answer)
+        jitBadgeDismissed = false
+        print("Kernarium: JIT \(jitState.title)")
+    }
 
     /// Switches to another guest without relaunching: the running guest
     /// is asked to power off (power key, so it shuts down cleanly), and
@@ -1346,7 +1375,30 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         // SIGALRM block, which the runtime then reasserts for itself.
         let worker = Thread {
             let result = Self.runThread(stop) {
-                runGuest(
+                // Ask for the JIT before the run: a debugger the person
+                // attached (StikDebug / LiveContainer Launch with JIT)
+                // prepares executable memory here, off the main thread.
+                // Stating no engine resolved to gadgets every time, so
+                // the answer decides the engine the request states. A
+                // launch that stated gadgets keeps them.
+                let engineStatement: UInt32
+                if ProcessInfo.processInfo.environment[
+                    "KERNARIUM_EXECUTION_ENGINE"
+                ] == "gadgets" {
+                    engineStatement = 2
+                    Task { @MainActor in
+                        EmulatorLauncher.shared.jitPrepared(answer: 5)
+                    }
+                } else {
+                    let answer = kernarium_runtime_loader_prepare_jit(
+                        1, guestMemoryMiB, vCPUCount
+                    )
+                    engineStatement = answer == 0 ? 1 : 2
+                    Task { @MainActor in
+                        EmulatorLauncher.shared.jitPrepared(answer: answer)
+                    }
+                }
+                return runGuest(
                     view: view,
                     boot: boot,
                     width: width,
@@ -1356,7 +1408,8 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
                     vCPUCount: vCPUCount,
                     autoResizeGuest: autoResizeGuest,
                     gpuBudget: gpuBudget,
-                    stylus: stylusRequested
+                    stylus: stylusRequested,
+                    engineStatement: engineStatement
                 )
             }
             Task { @MainActor in

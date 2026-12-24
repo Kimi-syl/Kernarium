@@ -844,6 +844,15 @@ if [ -x /bin/kernarium-resize-agent ]; then
 elif [ -x /newroot/usr/local/libexec/kernarium-resize-agent ]; then
 	/newroot/usr/local/libexec/kernarium-resize-agent </dev/null >/dev/null 2>&1 &
 fi
+# Tier 1 containers: install the in-guest helper so every Linux guest can
+# run a second rootfs in namespaces without a second kernel. Best effort:
+# a read-only direct root or a missing /usr/local/bin must not stop boot.
+if [ -f /bin/kernarium-container ]; then
+	mkdir -p /newroot/usr/local/bin /newroot/var/lib/kernarium-containers 2>/dev/null &&
+		cp -f /bin/kernarium-container \
+			/newroot/usr/local/bin/kernarium-container 2>/dev/null &&
+		chmod 0755 /newroot/usr/local/bin/kernarium-container 2>/dev/null || true
+fi
 echo "UML_BOOT_SWITCH_ROOT:$entry"
 # The host console is Ghostty (xterm-256color). Getty lines this init
 # writes say so; images with their own vt100 getty inherit this TERM

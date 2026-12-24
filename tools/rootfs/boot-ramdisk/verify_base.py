@@ -60,6 +60,7 @@ REQUIRED_PROGRAMS = (
 REQUIRED_LINKS = {
     "bin/[": "busybox",
     "bin/cat": "busybox",
+    "bin/chmod": "busybox",
     "bin/cp": "busybox",
     "bin/echo": "busybox",
     "bin/gunzip": "busybox",
@@ -109,6 +110,7 @@ ENTRY_MODES = {
     "etc/network": DIRECTORY | 0o777,
     "etc/passwd": REGULAR | 0o644,
     "etc/shadow": REGULAR | 0o600,
+    "bin/kernarium-container": REGULAR | 0o755,
     "init": REGULAR | 0o755,
     "root": DIRECTORY | 0o700,
     "tmp": DIRECTORY | 0o1777,
