@@ -19,6 +19,7 @@ investigation date.
 | Virtio input: the touchscreen, the hardware keyboard, mouse and pointer, their connected state | [`../darwin/device/input/README.md`](../darwin/device/input/README.md) and [`../kernel/common/input/README.md`](../kernel/common/input/README.md) |
 | Guest VA-API backend over the video decoder and encoder | [`../tools/video/va-v4l2/README.md`](../tools/video/va-v4l2/README.md) |
 | Attempted performance work | [`optimization-history.md`](optimization-history.md) |
+| Dual-running and native-performance research | [`dual-running-and-native-performance.md`](dual-running-and-native-performance.md) |
 | Performance tools, probes, and profilers | [`../tests/perf/README.md`](../tests/perf/README.md) |
 | Test fixtures: the video decoder frames and the vhost-user test devices | [`../tests/support/video/README.md`](../tests/support/video/README.md) and [`../tests/support/vhost_user/README.md`](../tests/support/vhost_user/README.md) |
 | Android test probes: motion input, location, storage accounting and the WebGL workload | [`../tests/integration/android/motion/README.md`](../tests/integration/android/motion/README.md), [`../tests/integration/android/location/README.md`](../tests/integration/android/location/README.md), [`../tests/integration/android/storage/README.md`](../tests/integration/android/storage/README.md) and [`../tests/integration/android/webgl/README.md`](../tests/integration/android/webgl/README.md) |

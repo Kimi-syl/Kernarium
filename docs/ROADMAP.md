@@ -11,4 +11,4 @@
 - Clipboard, resize, persistence polish
 
 ## Later
-- Dual guest research, app distribution
+- Dual guest research ([research](dual-running-and-native-performance.md): containers and hibernate-swap first, two live kernels is a redesign), app distribution
