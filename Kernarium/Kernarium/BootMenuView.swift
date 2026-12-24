@@ -165,6 +165,7 @@ struct BootMenuView: View {
     @State private var guestSettings: [String: GuestSettings] = [:]
     @State private var busy = false
     @State private var diagnosticsCopied = false
+    @State private var logExportURL: URL?
 
     enum SortMode: String, CaseIterable, Identifiable {
         case name = "Name"
@@ -362,13 +363,25 @@ struct BootMenuView: View {
                         )
                     }
                     .accessibilityIdentifier("bootMenuCopyDiagnosticsButton")
+                    Button {
+                        exportLog()
+                    } label: {
+                        Label(
+                            "Export log…",
+                            systemImage: "square.and.arrow.up"
+                        )
+                    }
+                    .accessibilityIdentifier("bootMenuExportLogButton")
                 } header: {
                     Text("Support")
                 } footer: {
                     Text(
-                        "Copies the build, JIT readiness, storage and "
-                            + "guest list for a bug report. No device "
-                            + "identifier or file contents."
+                        "Diagnostics copies the build, JIT readiness, "
+                            + "storage and guest list. The log adds "
+                            + "timestamped app events and the guest "
+                            + "console output, so check it before "
+                            + "sharing: it holds whatever the guest "
+                            + "printed."
                     )
                 }
                 Section {
@@ -466,6 +479,18 @@ struct BootMenuView: View {
         }
         .sheet(isPresented: $containersPresented) {
             ContainersSheet()
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { logExportURL != nil },
+                set: { if !$0 { logExportURL = nil } }
+            )
+        ) {
+            if let logExportURL {
+                LogExportSheet(url: logExportURL) {
+                    self.logExportURL = nil
+                }
+            }
         }
         .sheet(item: $snapshotsTarget) { entry in
             GuestSnapshotsSheet(
@@ -687,6 +712,24 @@ struct BootMenuView: View {
                 errorMessage = "Conversion failed: "
                     + error.localizedDescription
             }
+        }
+    }
+
+    /// Builds the shareable log file (diagnostics header plus the
+    /// newest log tail) and presents it for sharing or saving.
+    private func exportLog() {
+        do {
+            logExportURL = try KernariumLog.shared.makeExport(
+                diagnostics: KernariumDiagnostics.current(
+                    activeFilename: activeFilename,
+                    runningFilename: runningFilename,
+                    storageSummary: storageSummary,
+                    entries: entries
+                )
+            )
+        } catch {
+            errorMessage = "Log export failed: "
+                + error.localizedDescription
         }
     }
 
@@ -927,6 +970,62 @@ struct BootMenuView: View {
             }
         }
         reload()
+    }
+}
+
+/// The exported log, ready to share or save, with its size and a
+/// way to clear the stored log after a bug is captured.
+private struct LogExportSheet: View {
+    let url: URL
+    let done: () -> Void
+
+    @State private var cleared = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ShareLink(item: url) {
+                        Label(
+                            "Share log file…",
+                            systemImage: "square.and.arrow.up"
+                        )
+                    }
+                    .accessibilityIdentifier("logExportShareButton")
+                    LabeledContent(
+                        "Stored log",
+                        value: ByteCountFormatter.string(
+                            fromByteCount: KernariumLog.shared.sizeBytes,
+                            countStyle: .file
+                        )
+                    )
+                } footer: {
+                    Text(
+                        "The export holds the diagnostics summary and "
+                            + "the newest log: app events and guest "
+                            + "console output, including anything the "
+                            + "guest printed or echoed."
+                    )
+                }
+                Section {
+                    Button(
+                        cleared ? "Log cleared" : "Clear stored log",
+                        role: .destructive
+                    ) {
+                        KernariumLog.shared.clear()
+                        cleared = true
+                    }
+                    .disabled(cleared)
+                    .accessibilityIdentifier("logExportClearButton")
+                }
+            }
+            .navigationTitle("Export log")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { done() }
+                }
+            }
+        }
     }
 }
 

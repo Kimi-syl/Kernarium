@@ -1196,7 +1196,7 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
     func jitPrepared(answer: Int32) {
         jitState = GuestJitState(prepareAnswer: answer)
         jitBadgeDismissed = false
-        print("Kernarium: JIT \(jitState.title)")
+        KernariumLog.shared.record("JIT \(jitState.title)")
     }
 
     /// Switches to another guest without relaunching: the running guest
@@ -1296,14 +1296,14 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
                 configuredFilename: configuration.rootfsFilename
             )
         else {
-            print("Kernarium: invalid rootfs filename")
+            KernariumLog.shared.record("invalid rootfs filename")
             return
         }
         guard let selection = RootfsImage.selection(named: rootfsFilename) else {
             // Every layout of the guest view asks to start while the run is
             // idle, so a missing image is said, and published, once.
             if missingRootfs == nil {
-                print("Kernarium: Documents/\(rootfsFilename) is missing")
+                KernariumLog.shared.record("Documents/\(rootfsFilename) is missing")
                 missingRootfs = rootfsFilename
             }
             return
@@ -1323,7 +1323,7 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
                     memoryMiB: configuration.guestMemoryMiB,
                     ceilingMiB: EmulatorConfiguration.guestMemoryCeilingMiB
                 )
-                print("Kernarium: cannot start the guest: \(reason)")
+                KernariumLog.shared.record("cannot start the guest: \(reason)")
                 memoryRefusal = reason
             }
             return
@@ -1345,6 +1345,7 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         refusedStart = nil
         if startShortage != nil { startShortage = nil }
         runningGuestName = rootfsFilename
+        KernariumLog.shared.record("booting \(rootfsFilename)")
         runningGuestIsAndroid = selection.flavor == .android
         // The loader latches one flavour per process; selecting the
         // same flavour again after a clean power-off fails, which
@@ -1355,7 +1356,7 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
                     selection.flavor.rawValue
                 ) == 0
         else {
-            print("Kernarium: cannot load the runtime")
+            KernariumLog.shared.record("cannot load the runtime for \(rootfsFilename)")
             switchRefusal =
                 "The runtime for \(rootfsFilename) could not load. "
                 + "Relaunch Kernarium to boot it."
@@ -1562,7 +1563,7 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         restartIndicator.apply(event)
         restarting = restartIndicator.restarting
         updateStylus()
-        print("Kernarium: \(event)")
+        KernariumLog.shared.record("\(event)")
         if case .booted = event {
             // What the policy applied to the old kernel belongs to a kernel.
             GuestPersistence.shared.background?.guestDidRestart()
@@ -1601,7 +1602,7 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
                 {
                     lastHibernateSwap = record
                     HibernateSwapStore.save(record)
-                    print("Kernarium: \(record.summary)")
+                    KernariumLog.shared.record(record.summary)
                 }
                 pendingHibernateSwap = nil
             } else {
@@ -1618,7 +1619,7 @@ final class EmulatorLauncher: ObservableObject, SpaceRun {
         }
         updateStylus()
         UIApplication.shared.isIdleTimerDisabled = false
-        print("Kernarium: runtime returned \(result)")
+        KernariumLog.shared.record("runtime returned \(result)")
     }
 
     /// The Pencil reaches the guest while it runs, the application is active

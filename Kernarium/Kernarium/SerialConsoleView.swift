@@ -135,6 +135,9 @@ final class SerialConsoleController: ObservableObject {
 
     func receive(_ data: Data) {
         guard !data.isEmpty else { return }
+        // The debugging log keeps the guest's console even when no
+        // surface exists yet, so a failed boot is exportable.
+        KernariumLog.shared.recordConsole(data)
         guard terminalView?.surface != nil else {
             pendingOutput.append(data)
             if pendingOutput.count > 4_194_304 { pendingOutput.removeFirst(pendingOutput.count - 4_194_304) }

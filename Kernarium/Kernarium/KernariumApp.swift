@@ -5,6 +5,12 @@ import SwiftUI
 @main
 struct KernariumApp: App {
     init() {
+        let info = Bundle.main.infoDictionary
+        KernariumLog.shared.record(
+            "launched "
+                + "\(info?["CFBundleShortVersionString"] as? String ?? "?")"
+                + " (\(info?["CFBundleVersion"] as? String ?? "?"))"
+        )
         // Before any view: the display and the terminal compile Metal
         // pipelines as they are created, and that reads the shader cache.
         MetalShaderCache.removeIfBloatedBeforeFirstUse()
