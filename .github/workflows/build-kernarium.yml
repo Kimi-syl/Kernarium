@@ -7,6 +7,11 @@ name: Build Kernarium IPA (unsigned)
 
 on:
   workflow_dispatch:
+    inputs:
+      rebuild_boot_base:
+        description: "Rebuild boot base instead of using the pinned artifact"
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -22,12 +27,15 @@ concurrency:
 
 jobs:
   # The boot base carries the BusyBox applets guest /init unpacks
-  # tar/docker archives with (tar/unxz/gunzip/mv/rmdir/sed) and the
-  # console resize agent. The previously pinned artifact predates
-  # archive guests and has none of them, so every tar/docker guest
-  # failed first-boot unpack; build the base from this checkout
-  # instead of pinning an old run's artifact.
+  # tar/docker archives with (tar/unxz/gunzip/mv/rmdir/sed/ip) and
+  # the console resize agent. It only changes when the BusyBox
+  # fragment / rootfs starter inputs change, so normal runs reuse
+  # the pinned artifact from run 51568951088 (built 2026-12-24,
+  # expires 2027-03-24) instead of spending ~20 min rebuilding it.
+  # After changing those inputs, dispatch once with
+  # rebuild_boot_base=true, then re-pin run-id below to that run.
   boot-base:
+    if: ${{ inputs.rebuild_boot_base }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     steps:
@@ -56,7 +64,8 @@ jobs:
           set -eu
           listing=$(gzip -dc "$RUNNER_TEMP/boot-base-output/uml-boot-base-aarch64.cpio.gz" | cpio -it 2>/dev/null)
           for applet in bin/tar bin/unxz bin/gunzip bin/cat bin/ln \
-              bin/mv bin/rm bin/rmdir bin/sed bin/kernarium-resize-agent; do
+              bin/mv bin/rm bin/rmdir bin/sed bin/ip bin/chmod \
+              bin/kernarium-container bin/kernarium-resize-agent; do
             printf '%s\n' "$listing" | grep -qx "\./$applet\|$applet" \
               || { echo "boot base is missing $applet"; exit 1; }
             echo "ok $applet"
@@ -70,6 +79,8 @@ jobs:
 
   build:
     needs: boot-base
+    # boot-base is skipped on normal (pinned-artifact) runs.
+    if: ${{ !cancelled() && (needs.boot-base.result == 'success' || needs.boot-base.result == 'skipped') }}
     # Xcode 27 / iOS 26 SDK runner (deployment target is iOS 26.0).
     runs-on: xcode-27
     timeout-minutes: 360
@@ -82,10 +93,20 @@ jobs:
         with:
           fetch-depth: 1
 
-      # This run's boot base (boot-base job), not a pinned old run:
-      # the pinned base has no tar applets, so archive guests
-      # cannot unpack. Same-run download needs no token.
-      - uses: actions/download-artifact@v4
+      # Pinned boot base (run 51568951088, verified to carry
+      # tar/unxz/gunzip/mv/rmdir/sed/ip/chmod, kernarium-container
+      # and the resize agent); cross-run download needs the token.
+      - name: Download pinned boot base
+        if: ${{ !inputs.rebuild_boot_base }}
+        uses: actions/download-artifact@v4
+        with:
+          name: uml-boot-base-aarch64
+          path: .build/rootfs/starter-20261205-boot-base-r1
+          run-id: 51568951088
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Download rebuilt boot base
+        if: ${{ inputs.rebuild_boot_base }}
+        uses: actions/download-artifact@v4
         with:
           name: uml-boot-base-aarch64
           path: .build/rootfs/starter-20261205-boot-base-r1
