@@ -64,6 +64,7 @@ REQUIRED_LINKS = {
     "bin/cp": "busybox",
     "bin/echo": "busybox",
     "bin/gunzip": "busybox",
+    "bin/ip": "busybox",
     "bin/ln": "busybox",
     "bin/mkdir": "busybox",
     "bin/mount": "busybox",

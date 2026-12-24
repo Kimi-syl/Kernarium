@@ -81,7 +81,7 @@ install -m 0755 "$script_dir/../../boot-ramdisk/kernarium-container" \
 	"$staging/bin/kernarium-container"
 install -m 0644 "$target/etc/passwd" "$staging/etc/passwd"
 install -m 0600 "$target/etc/shadow" "$staging/etc/shadow"
-for applet in sh chmod cp echo mkdir mount printf sleep sync umount [ cat gunzip ln mv rm rmdir sed tar unxz; do
+for applet in sh chmod cp echo mkdir mount printf sleep sync umount [ cat gunzip ip ln mv rm rmdir sed tar unxz; do
 	ln -s busybox "$staging/bin/$applet"
 done
 ln -s ../bin/busybox "$staging/sbin/blkid"

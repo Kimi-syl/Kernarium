@@ -25,7 +25,12 @@ it. Keep payloads small: the whole initrd sits in boot memory during unpack.
 [`init`](init) mounts devtmpfs/proc/sysfs and the root image, installs `/payload`,
 and `switch_root`s into the entry as PID 1 (`UML_BOOT_SWITCH_ROOT:<entry>` or
 `UML_BOOT_ERROR:<reason>`). It owns the `/boot.env` keys and defaults (unknown
-keys fail). Root overlay modes: `tmpfs` (throwaway overlay, Kernarium's
+keys fail). When the entry is `/sbin/init` but the tree carries none (Debian
+and Ubuntu container images ship no init), it boots systemd directly if the
+tree has it, else a fallback init it installs at
+`/usr/local/libexec/kernarium-init` (`UML_BOOT_ENTRY_FALLBACK:<entry>`): a root
+shell on the serial console with working poweroff/reboot, until the guest
+installs a real init. Root overlay modes: `tmpfs` (throwaway overlay, Kernarium's
 default), `ext4` (formatted afresh on the named device, erasing prior contents),
 and `none` (read-write root directly, as in [`../starter/boot.env`](../starter/boot.env)).
 

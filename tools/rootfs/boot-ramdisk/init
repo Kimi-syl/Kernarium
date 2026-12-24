@@ -632,6 +632,199 @@ tree_has_init() {
 		exists_in_tree "$1/lib/systemd/systemd"
 }
 
+# A program the tree $1 carries at the absolute path $2, counting the
+# merged-/usr spelling of /sbin and /bin paths, whose symlink into
+# usr dangles against the ramdisk root. A directory is not a program.
+tree_has_program() {
+	if exists_in_tree "$1$2" && [ ! -d "$1$2" ]; then
+		return 0
+	fi
+	case "$2" in
+	/sbin/* | /bin/*)
+		exists_in_tree "$1/usr$2" && [ ! -d "$1/usr$2" ]
+		;;
+	*) return 1 ;;
+	esac
+}
+
+# A poweroff-style command for the fallback init below, installed at
+# /usr/local/sbin/$1 when the tree has none of its own, sending
+# signal $2 to PID 1. The command checks what PID 1 is first: once
+# the guest installs a real init (apt install systemd-sysv), the
+# real command it brings must win over this helper, which stays in
+# the upper layer.
+install_power_helper() {
+	local name=$1 signal=$2
+	tree_has_program /newroot "/sbin/$name" && return 0
+	mkdir -p /newroot/usr/local/sbin 2>/dev/null || return 0
+	{
+		printf '%s\n' '#!/bin/sh'
+		printf '%s\n' \
+			'# Installed by Kernarium for a guest with no init of its own.'
+		printf '%s\n' 'read -r comm </proc/1/comm 2>/dev/null || comm='
+		printf '%s\n' 'case "$comm" in'
+		printf '%s\n' 'sh | dash | bash | ash) ;;'
+		printf '*) exec /usr/sbin/%s "$@" ;;\n' "$name"
+		printf '%s\n' 'esac'
+		if [ "$name" = shutdown ]; then
+			printf '%s\n' 'case " $* " in'
+			printf '%s\n' '*" -r "*) kill -USR2 1 ;;'
+			printf '%s\n' '*) kill -USR1 1 ;;'
+			printf '%s\n' 'esac'
+		else
+			printf 'kill -%s 1\n' "$signal"
+		fi
+	} >"/newroot/usr/local/sbin/$name" 2>/dev/null &&
+		chmod 0755 "/newroot/usr/local/sbin/$name" 2>/dev/null ||
+		true
+}
+
+# The init a container image without one gets. Debian and Ubuntu
+# docker images ship no init at all -- no systemd, no sysvinit, only
+# a shell -- so /sbin/init does not exist and switch_root died with
+# "can't execute '/sbin/init': No such file or directory"; Alpine
+# works only because BusyBox provides one. This script, run by the
+# image's own /bin/sh as PID 1, does the minimum an init owes the
+# console: runtime mounts, the user network's fixed lease when the
+# image carries a tool to set it, a root shell on the serial
+# console, and poweroff/reboot through the helpers above. It lives
+# outside /sbin so installing a real init later is not blocked, and
+# resolve_entry stops choosing it once one exists.
+install_fallback_init() {
+	mkdir -p /newroot/usr/local/libexec 2>/dev/null || return 1
+	cat >/newroot/usr/local/libexec/kernarium-init <<-'EOF' 2>/dev/null || return 1
+		#!/bin/sh
+		# Kernarium fallback init for an image with no init of its own.
+		PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+		export PATH
+		HOME=/root
+		export HOME
+		TERM=${TERM:-xterm-256color}
+		export TERM
+		mount -t proc proc /proc 2>/dev/null
+		mount -t sysfs sysfs /sys 2>/dev/null
+		[ -e /dev/null ] || mount -t devtmpfs devtmpfs /dev 2>/dev/null
+		mkdir -p /dev/pts /dev/shm /run /sys/fs/cgroup /tmp
+		chmod 1777 /tmp 2>/dev/null
+		mount -t devpts devpts /dev/pts -o gid=5,mode=620 2>/dev/null
+		mount -t tmpfs tmpfs /dev/shm -o mode=1777,nosuid,nodev 2>/dev/null
+		mount -t tmpfs tmpfs /run -o mode=755,nosuid,nodev 2>/dev/null
+		mkdir -p /run/lock
+		chmod 1777 /run/lock 2>/dev/null
+		mount -t cgroup2 cgroup2 /sys/fs/cgroup 2>/dev/null
+		if [ -s /etc/hostname ]; then
+			hostname "$(cat /etc/hostname)" 2>/dev/null
+		fi
+		# The SLiRP user network's fixed lease, when the image
+		# carries a tool to set it; the boot init may already
+		# have configured eth0 from the ramdisk.
+		ip_cmd=
+		for candidate in /usr/sbin/ip /sbin/ip /usr/bin/ip /bin/ip; do
+			[ -x "$candidate" ] && ip_cmd=$candidate && break
+		done
+		if [ -n "$ip_cmd" ]; then
+			"$ip_cmd" link set lo up 2>/dev/null
+			"$ip_cmd" link set eth0 up 2>/dev/null
+			"$ip_cmd" addr add 10.0.2.15/24 dev eth0 2>/dev/null
+			"$ip_cmd" route add default via 10.0.2.2 2>/dev/null
+		elif [ -x /usr/sbin/dhclient ]; then
+			/usr/sbin/dhclient eth0 >/dev/null 2>&1 &
+		elif [ -x /usr/sbin/dhcpcd ]; then
+			/usr/sbin/dhcpcd eth0 >/dev/null 2>&1 &
+		elif [ -x /sbin/udhcpc ]; then
+			/sbin/udhcpc -i eth0 >/dev/null 2>&1 &
+		fi
+		power_off() {
+			sync
+			echo o >/proc/sysrq-trigger 2>/dev/null
+			sleep 2
+			exit 0
+		}
+		reboot_guest() {
+			sync
+			echo b >/proc/sysrq-trigger 2>/dev/null
+			sleep 2
+			exit 0
+		}
+		trap power_off USR1 TERM
+		trap reboot_guest USR2 INT
+		echo "kernarium: no init in this image; fallback init, root shell"
+		echo "kernarium: poweroff/reboot work; install systemd-sysv for services"
+		console=ttyS0
+		[ -e /dev/ttyS0 ] || console=console
+		agetty=
+		for candidate in /usr/sbin/agetty /sbin/agetty; do
+			[ -x "$candidate" ] && agetty=$candidate && break
+		done
+		while :; do
+			if [ -n "$agetty" ]; then
+				"$agetty" --autologin root -L "$console" 115200 "$TERM" \
+					</dev/"$console" >/dev/"$console" 2>&1 &
+			elif [ -x /usr/bin/setsid ]; then
+				setsid /bin/sh -l </dev/"$console" >/dev/"$console" 2>&1 &
+			else
+				/bin/sh -l </dev/"$console" >/dev/"$console" 2>&1 &
+			fi
+			wait $!
+			sleep 1
+		done
+	EOF
+	chmod 0755 /newroot/usr/local/libexec/kernarium-init 2>/dev/null ||
+		return 1
+	install_power_helper poweroff USR1
+	install_power_helper halt USR1
+	install_power_helper reboot USR2
+	install_power_helper shutdown USR1
+}
+
+# The user network's fixed lease, set from the ramdisk before
+# switch_root for a fallback-init guest: a Debian or Ubuntu docker
+# image carries no ip tool of its own, so without this the shell it
+# boots to is offline and cannot even apt install one. The address
+# and gateway are the SLiRP provider's (session sets the same).
+# Best effort: a base built before the ip applet, or a guest with
+# no eth0, boots offline rather than not at all.
+configure_fallback_network() {
+	[ -x /bin/ip ] || return 0
+	/bin/ip link set lo up 2>/dev/null || true
+	/bin/ip link show eth0 >/dev/null 2>&1 || return 0
+	/bin/ip link set eth0 up 2>/dev/null || true
+	/bin/ip addr add 10.0.2.15/24 dev eth0 2>/dev/null || true
+	/bin/ip route add default via 10.0.2.2 2>/dev/null || true
+}
+
+# Choose what switch_root execs when the entry is /sbin/init but the
+# tree does not carry one. An explicit entry naming anything else is
+# the caller's and is left to fail loudly if it is missing. A tree
+# with systemd but no /sbin/init symlink boots systemd directly;
+# a tree with only a shell (Debian/Ubuntu docker) gets the fallback
+# init above, or the shell itself when even that cannot be written.
+# This runs on every boot, so guests unpacked before it existed --
+# whose cached upper layer holds the half-built tree -- are fixed
+# without re-unpacking, and a guest that later installs a real init
+# boots that instead.
+resolve_entry() {
+	local candidate
+	[ "$entry" = /sbin/init ] || return 0
+	tree_has_program /newroot /sbin/init && return 0
+	for candidate in /usr/lib/systemd/systemd /lib/systemd/systemd \
+		/sbin/openrc-init /usr/sbin/openrc-init; do
+		if tree_has_program /newroot "$candidate"; then
+			entry=$candidate
+			echo "UML_BOOT_ENTRY_FALLBACK:$entry"
+			return 0
+		fi
+	done
+	tree_has_program /newroot /bin/sh || return 0
+	if install_fallback_init; then
+		entry=/usr/local/libexec/kernarium-init
+	else
+		entry=/bin/sh
+	fi
+	echo "UML_BOOT_ENTRY_FALLBACK:$entry"
+	configure_fallback_network
+}
+
 # Merge directory $1 into directory $2 and remove $1, moving entries
 # (dotfiles included) so modes, owners, symlinks and hardlinks are
 # the unpacked ones and no second copy needs disk room. A name both
@@ -871,6 +1064,10 @@ esac
 if [ -d /payload ]; then
 	install_payload /payload /newroot
 fi
+# A tree with no /sbin/init (Debian/Ubuntu docker) gets a fallback
+# entry here, while the new root is still writable through the
+# overlay and /dev/null still exists for the writes.
+resolve_entry
 # Everything that redirects through /dev/null runs before the devtmpfs
 # move below: once /dev moves into the new root, the ramdisk /dev has
 # no null node, every 2>/dev/null fails, and ash skips the command --
