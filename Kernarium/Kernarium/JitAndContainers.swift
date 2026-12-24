@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 import Foundation
+import GuestHostCore
 import SwiftUI
+import UIKit
 
 /// Whether the running guest executes on the JIT or the gadget
 /// interpreter, as the runtime answered when the run started
@@ -115,46 +117,220 @@ struct JitBadge: View {
     }
 }
 
-/// The boot menu's performance row: whether a debugger is attached now
-/// (the precondition for JIT), before any guest starts.
+/// Whether the boot menu should ask an attached debugger to prepare
+/// the JIT right now. StikDebug's universal script detaches after a
+/// few seconds with no request, so waiting until a guest boots loses
+/// it: the request has to go out as soon as the attach is seen. One
+/// attempt per attach, never while a guest runs (the request stops
+/// every thread and the engine cannot change mid-run), and never for
+/// a launch that stated gadgets.
+enum JitBootMenuLogic {
+    static func shouldPrepare(
+        debuggerAttached: Bool,
+        alreadyPrepared: Bool,
+        preparing: Bool,
+        attemptedThisAttach: Bool,
+        guestRunning: Bool,
+        gadgetsLaunch: Bool,
+        hasSelectedGuest: Bool
+    ) -> Bool {
+        debuggerAttached && !alreadyPrepared && !preparing
+            && !attemptedThisAttach && !guestRunning && !gadgetsLaunch
+            && hasSelectedGuest
+    }
+}
+
+/// The boot menu's performance row. It watches for a debugger while
+/// the menu is up — StikDebug attaches after the menu appears, so a
+/// one-off check on appear goes stale — and asks it to prepare the
+/// JIT immediately, before its script gives up and detaches. Once
+/// prepared, the debugger is told to leave, so readiness is read
+/// from the prepared memory, not from a debugger still being there.
 struct JitBootMenuSection: View {
+    /// A guest is running under this menu (switching): show the
+    /// state, but do not ask a debugger for anything.
+    var guestRunning = false
+
+    private enum Phase: Equatable {
+        case off
+        case preparing
+        case ready
+        case failed(GuestJitState)
+    }
+
+    @State private var phase = Phase.off
     @State private var debuggerAttached = false
+    @State private var attemptedThisAttach = false
+    @State private var stikDebugOpenable = false
+
+    private var gadgetsLaunch: Bool {
+        ProcessInfo.processInfo.environment["KERNARIUM_EXECUTION_ENGINE"]
+            == "gadgets"
+    }
 
     var body: some View {
         Section {
             HStack(spacing: 12) {
                 Image(
-                    systemName: debuggerAttached
+                    systemName: phase == .ready || phase == .preparing
                         ? "bolt.fill" : "bolt.slash.fill"
                 )
-                .foregroundStyle(debuggerAttached ? .green : .orange)
+                .foregroundStyle(
+                    phase == .ready ? .green : .orange
+                )
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(
-                        debuggerAttached
-                            ? "JIT ready to prepare" : "JIT off — slow"
-                    )
-                    Text(
-                        debuggerAttached
-                            ? "A debugger is attached; the guest will "
-                                + "ask it to prepare native execution."
-                            : "No debugger is attached, so guests run "
-                                + "on the gadget interpreter. Relaunch "
-                                + "with JIT (StikDebug, or "
-                                + "LiveContainer's Launch with JIT)."
-                    )
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    Text(title)
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
             }
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("bootMenuJitRow")
+            if phase != .ready, phase != .preparing, !guestRunning,
+                !gadgetsLaunch, stikDebugOpenable
+            {
+                Button("Turn on JIT with StikDebug") {
+                    turnOnWithStikDebug()
+                }
+                .accessibilityIdentifier("bootMenuTurnOnJitButton")
+            }
         } header: {
             Text("Performance")
         }
-        .onAppear {
-            debuggerAttached =
-                kernarium_runtime_loader_debugger_attached() != 0
+        .task {
+            stikDebugOpenable =
+                UIApplication.shared.canOpenURL(StikDebugRequest.probe)
+            while !Task.isCancelled {
+                refresh()
+                try? await Task.sleep(for: .milliseconds(500))
+            }
         }
+    }
+
+    private var title: String {
+        switch phase {
+        case .ready: "JIT ready"
+        case .preparing: "Preparing JIT…"
+        case .off, .failed: "JIT off — slow"
+        }
+    }
+
+    private var message: String {
+        switch phase {
+        case .ready:
+            "Executable memory is prepared; the guest will run as "
+                + "native blocks. The debugger has detached, as it "
+                + "should."
+        case .preparing:
+            "Asking the attached debugger to prepare native "
+                + "execution."
+        case .failed(let state):
+            state.message
+        case .off:
+            if gadgetsLaunch {
+                "This launch asked for the gadget interpreter."
+            } else if debuggerAttached {
+                "A debugger is attached; preparing native execution "
+                    + "for the selected guest."
+            } else {
+                "No debugger is attached, so guests run on the "
+                    + "gadget interpreter. Turn on JIT with StikDebug, "
+                    + "or relaunch with LiveContainer's Launch with JIT."
+            }
+        }
+    }
+
+    /// The selected guest's shape and flavour, as a boot of it would
+    /// state them: its stored settings over the global ones.
+    private func selectedGuest()
+        -> (flavor: UInt32, memoryMiB: UInt32, vCPUs: UInt32)?
+    {
+        let global = EmulatorConfiguration.load()
+        guard
+            let selection = RootfsImage.selection(
+                named: global.rootfsFilename
+            )
+        else { return nil }
+        let configuration = GuestSettings.load(
+            filename: global.rootfsFilename
+        ).applied(to: global)
+        return (
+            selection.flavor.rawValue,
+            UInt32(clamping: configuration.guestMemoryMiB),
+            UInt32(clamping: configuration.vCPUCount)
+        )
+    }
+
+    private func refresh() {
+        let attached =
+            kernarium_runtime_loader_debugger_attached() != 0
+        debuggerAttached = attached
+        if !attached, phase != .preparing {
+            // The next attach is a fresh chance to ask.
+            attemptedThisAttach = false
+        }
+        let guest = selectedGuest()
+        let prepared = guest.map {
+            kernarium_runtime_loader_jit_matches_prepared(
+                $0.memoryMiB, $0.vCPUs
+            ) != 0
+        } ?? false
+        if prepared {
+            phase = .ready
+            return
+        }
+        if phase == .ready {
+            phase = .off
+        }
+        guard
+            JitBootMenuLogic.shouldPrepare(
+                debuggerAttached: attached,
+                alreadyPrepared: prepared,
+                preparing: phase == .preparing,
+                attemptedThisAttach: attemptedThisAttach,
+                guestRunning: guestRunning,
+                gadgetsLaunch: gadgetsLaunch,
+                hasSelectedGuest: guest != nil
+            ), let guest
+        else { return }
+        attemptedThisAttach = true
+        phase = .preparing
+        KernariumLog.shared.record(
+            "debugger attached; preparing JIT for "
+                + "\(guest.memoryMiB) MiB, \(guest.vCPUs) vCPUs"
+        )
+        Task.detached(priority: .userInitiated) {
+            // Selecting latches the flavour for the process, as the
+            // boot of this guest would; without it prepare_jit has
+            // no runtime to ask and answers unsupported.
+            let answer: Int32 =
+                if kernarium_runtime_loader_select(guest.flavor) == 0 {
+                    kernarium_runtime_loader_prepare_jit(
+                        1, guest.memoryMiB, guest.vCPUs
+                    )
+                } else {
+                    1
+                }
+            await MainActor.run {
+                let state = GuestJitState(prepareAnswer: answer)
+                phase = state.isOn ? .ready : .failed(state)
+                KernariumLog.shared.record("JIT \(state.title)")
+            }
+        }
+    }
+
+    private func turnOnWithStikDebug() {
+        guard let bundleIdentifier = Bundle.main.bundleIdentifier,
+            let url = StikDebugRequest.url(
+                bundleIdentifier: bundleIdentifier,
+                processIdentifier: getpid()
+            )
+        else { return }
+        attemptedThisAttach = false
+        if case .failed = phase { phase = .off }
+        KernariumLog.shared.record("asking StikDebug to turn on JIT")
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
     }
 }
 

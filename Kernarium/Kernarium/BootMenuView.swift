@@ -312,7 +312,7 @@ struct BootMenuView: View {
                         }
                     }
                 }
-                JitBootMenuSection()
+                JitBootMenuSection(guestRunning: runningFilename != nil)
                 Section {
                     Button {
                         containersPresented = true
