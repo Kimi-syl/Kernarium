@@ -63,6 +63,18 @@ struct BootMenuView: View {
     @State private var activeFilename = ""
     @State private var autoBootLast = false
     @State private var showingImporter = false
+    @State private var importerPurpose: ImporterPurpose = .importFiles
+    @State private var conversionProgress: Double?
+    @State private var conversionStage = ""
+
+    /// The one file importer serves both adding guests as-is and
+    /// converting an image into a guest; two importer modifiers on one
+    /// view do not both present.
+    enum ImporterPurpose {
+        case importFiles
+        case convertImage
+    }
+
     @State private var renameTarget: BootMenuEntry?
     @State private var renameText = ""
     @State private var deleteTarget: BootMenuEntry?
@@ -157,6 +169,46 @@ struct BootMenuView: View {
         NavigationStack {
             List {
                 Section {
+                    Button {
+                        importerPurpose = .convertImage
+                        showingImporter = true
+                    } label: {
+                        Label(
+                            "Convert image…",
+                            systemImage: "arrow.triangle.2.circlepath"
+                        )
+                    }
+                    .disabled(conversionProgress != nil)
+                    .accessibilityIdentifier("bootMenuConvertImageButton")
+                    if let conversionProgress {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ProgressView(value: conversionProgress)
+                            Text(conversionStage)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        .accessibilityIdentifier("bootMenuConversionProgress")
+                    }
+                    Button {
+                        importerPurpose = .importFiles
+                        showingImporter = true
+                    } label: {
+                        Label(
+                            "Import file…",
+                            systemImage: "square.and.arrow.down"
+                        )
+                    }
+                    .accessibilityIdentifier("bootMenuImportButton")
+                } header: {
+                    Text("Add a guest")
+                } footer: {
+                    Text(
+                        "Convert turns an ISO, qcow2, raw or .xz disk "
+                            + "image, a tar or Docker archive, or a folder "
+                            + "holding a rootfs into a bootable guest."
+                    )
+                }
+                Section {
                     if entries.filter(\.isBootable).isEmpty {
                         Text(Self.emptyGuestsMessage)
                             .foregroundStyle(.secondary)
@@ -195,12 +247,6 @@ struct BootMenuView: View {
                             configuration.autoBootLast = value
                             configuration.save(defaults: defaults)
                         }
-                    Button {
-                        showingImporter = true
-                    } label: {
-                        Label("Import file…", systemImage: "square.and.arrow.down")
-                    }
-                    .accessibilityIdentifier("bootMenuImportButton")
                 }
             }
             .navigationTitle("Boot menu")
@@ -231,12 +277,17 @@ struct BootMenuView: View {
         .onAppear { reload() }
         .fileImporter(
             isPresented: $showingImporter,
-            allowedContentTypes: Self.importableTypes,
-            allowsMultipleSelection: true
+            allowedContentTypes: importerPurpose == .convertImage
+                ? Self.convertibleTypes : Self.importableTypes,
+            allowsMultipleSelection: importerPurpose == .importFiles
         ) { result in
             switch result {
             case .success(let urls):
-                importFiles(urls)
+                if importerPurpose == .convertImage {
+                    if let url = urls.first { convertImage(url) }
+                } else {
+                    importFiles(urls)
+                }
             case .failure(let error):
                 errorMessage = error.localizedDescription
             }
@@ -429,6 +480,51 @@ struct BootMenuView: View {
             }
         }
         return types
+    }
+
+    /// Everything the converter accepts; unknown extensions fall back to
+    /// generic data so raw images with odd names can still be picked.
+    private static var convertibleTypes: [UTType] {
+        var types: [UTType] = [.data, .item, .diskImage, .folder]
+        let extensions = [
+            "iso", "qcow2", "qcow", "raw", "img", "ext4", "erofs",
+            "squashfs", "tar", "xz", "gz",
+        ]
+        for ext in extensions {
+            if let type = UTType(filenameExtension: ext) {
+                types.append(type)
+            }
+        }
+        return types
+    }
+
+    /// Converts the picked image into a guest in Documents, then makes
+    /// it the active guest, as the settings converter does.
+    private func convertImage(_ url: URL) {
+        conversionProgress = 0
+        conversionStage = "Reading image…"
+        let documents = documents
+        Task { @MainActor in
+            defer {
+                conversionProgress = nil
+                conversionStage = ""
+            }
+            do {
+                let filename = try await ImageConverter.convert(
+                    source: url, documents: documents
+                ) { fraction, stage in
+                    Task { @MainActor in
+                        conversionProgress = fraction
+                        conversionStage = stage
+                    }
+                }
+                reload()
+                setActive(filename)
+            } catch {
+                errorMessage = "Conversion failed: "
+                    + error.localizedDescription
+            }
+        }
     }
 
     private func reload() {
