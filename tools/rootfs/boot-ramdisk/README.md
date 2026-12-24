@@ -30,10 +30,15 @@ and Ubuntu container images ship no init), it boots systemd directly if the
 tree has it, else a fallback init it installs at
 `/usr/local/libexec/kernarium-init` (`UML_BOOT_ENTRY_FALLBACK:<entry>`): a root
 shell on the serial console with working poweroff/reboot, until the guest
-installs a real init. Before `switch_root` it also comments out `fstab`
-entries naming a device the guest does not have (a full image's `/boot` and
-`/boot/efi` partitions), which would otherwise stall systemd on a device
-timeout every boot; present devices and pseudo-filesystems stay. Root
+installs a real init. Before `switch_root` it also neutralises every absent-device stall a full
+image can carry -- `fstab` and `crypttab` entries naming a device the guest
+does not have (a Fedora image's `/boot` and `/boot/efi` partitions, a LUKS
+volume left behind), mount/automount/swap units whose `What=` device is
+absent, and the GPT auto-generator when no attached disk has a GPT -- each
+of which would otherwise stall systemd on a 45s device timeout every boot;
+present devices and pseudo-filesystems stay, and the log lines
+(`UML_BOOT_FSTAB:`, `UML_BOOT_CRYPTTAB:`, `UML_BOOT_UNITS:`) say what was
+changed. Root
 overlay modes: `tmpfs` (throwaway overlay, Kernarium's
 default), `ext4` (formatted afresh on the named device, erasing prior contents),
 and `none` (read-write root directly, as in [`../starter/boot.env`](../starter/boot.env)).

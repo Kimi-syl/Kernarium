@@ -470,6 +470,54 @@ sanitize_inittab() {
 	rm -f "$r/etc/inittab.uml-fixup"
 }
 
+
+# The blkid identity of every device in $1, for spec_present below.
+device_identities() {
+	local device ident=
+	for device in "$1"/*; do
+		[ -b "$device" ] || [ -f "$device" ] || continue
+		ident="$ident $(blkid "$device" 2>/dev/null)"
+	done
+	printf '%s' "$ident"
+}
+
+# Whether the device spec $1 (UUID=, /dev/..., a path in the tree
+# $4) names something this machine has, given the blkid identities
+# $2 and the device directory $3. An unrecognised spec counts as
+# present: only a device known to be absent may be disabled.
+spec_present() {
+	local rest
+	case "$1" in
+	UUID=* | LABEL=* | PARTUUID=* | PARTLABEL=*)
+		case "$2" in
+		*"${1%%=*}=\"${1#*=}\""*) return 0 ;;
+		esac
+		return 1
+		;;
+	/dev/disk/by-uuid/* | /dev/disk/by-label/* | \
+	/dev/disk/by-partuuid/* | /dev/disk/by-partlabel/*)
+		rest=${1#/dev/disk/by-}
+		case "$rest" in
+		uuid/*) rest="UUID=\"${rest#uuid/}\"" ;;
+		label/*) rest="LABEL=\"${rest#label/}\"" ;;
+		partuuid/*) rest="PARTUUID=\"${rest#partuuid/}\"" ;;
+		partlabel/*) rest="PARTLABEL=\"${rest#partlabel/}\"" ;;
+		esac
+		case "$2" in *"$rest"*) return 0 ;; esac
+		return 1
+		;;
+	/dev/*)
+		[ -e "$3/${1#/dev/}" ]
+		;;
+	/*)
+		exists_in_tree "$4$1"
+		;;
+	*)
+		return 0
+		;;
+	esac
+}
+
 # Comment out fstab entries naming a device this machine does not
 # have. A full image (Fedora GNOME) carries /boot and /boot/efi
 # entries for partitions the converter did not bring over, and
@@ -568,6 +616,124 @@ sanitize_fstab() {
 			echo "UML_BOOT_FIXUP_WARN:fstab-sanitize"
 	fi
 	rm -f "$r/etc/fstab.uml-fixup"
+	echo "UML_BOOT_FSTAB:changed=$changed"
+}
+
+
+# The same absent-device stall through /etc/crypttab: a Fedora
+# install that encrypted a partition the converter did not bring
+# over leaves systemd-cryptsetup waiting on its UUID device.
+# Comment those entries; a present device keeps its entry.
+sanitize_crypttab() {
+	local r=$1 devdir=${2:-/dev} line spec ident changed=0
+	[ -f "$r/etc/crypttab" ] && [ ! -L "$r/etc/crypttab" ] || return 0
+	ident=$(device_identities "$devdir")
+	set -f
+	while IFS= read -r line || [ -n "$line" ]; do
+		case "$line" in
+		'' | '#'*) ;;
+		*)
+			set -- $line
+			spec=${2-}
+			if [ -n "$spec" ] &&
+				! spec_present "$spec" "$ident" "$devdir" "$r"; then
+				line="#$line"
+				changed=1
+			fi
+			;;
+		esac
+		printf '%s\n' "$line"
+	done <"$r/etc/crypttab" >"$r/etc/crypttab.uml-fixup" || {
+		set +f
+		rm -f "$r/etc/crypttab.uml-fixup"
+		echo "UML_BOOT_FIXUP_WARN:crypttab-sanitize"
+		return 0
+	}
+	set +f
+	if [ "$changed" = 1 ]; then
+		cat "$r/etc/crypttab.uml-fixup" >"$r/etc/crypttab" ||
+			echo "UML_BOOT_FIXUP_WARN:crypttab-sanitize"
+	fi
+	rm -f "$r/etc/crypttab.uml-fixup"
+	echo "UML_BOOT_CRYPTTAB:changed=$changed"
+}
+
+# And through hand-written or shipped mount, automount and swap
+# units whose What= device is absent: each waits out the same
+# device timeout. An /etc unit is moved aside (never deleted, so
+# the guest owner can put it back), a shipped unit is masked in
+# /etc, and the GPT auto-generator is disabled when no attached
+# disk carries a GPT for it to discover partitions on -- the root
+# here is a partition image, so it can only invent waits for an
+# ESP or swap partition that was not brought over.
+sanitize_mount_units() {
+	local r=$1 devdir=${2:-/dev} ident unit name what dir link
+	local disabled=0 masked=0
+	[ -d "$r/etc/systemd/system" ] ||
+		[ -d "$r/usr/lib/systemd/system" ] || return 0
+	ident=$(device_identities "$devdir")
+	for unit in "$r"/etc/systemd/system/*.mount \
+		"$r"/etc/systemd/system/*.automount \
+		"$r"/etc/systemd/system/*.swap; do
+		[ -f "$unit" ] && [ ! -L "$unit" ] || continue
+		what=$(sed -n 's/^What=//p' "$unit" | head -n 1)
+		[ -n "$what" ] || continue
+		spec_present "$what" "$ident" "$devdir" "$r" && continue
+		name=${unit##*/}
+		if mv "$unit" "$unit.uml-disabled"; then
+			disabled=$((disabled + 1))
+			echo "UML_BOOT_UNIT_DISABLED:$name:$what"
+			for link in "$r"/etc/systemd/system/*.wants/"$name"; do
+				[ -L "$link" ] && rm -f "$link"
+			done
+		fi
+	done
+	for dir in usr/lib/systemd/system lib/systemd/system; do
+		for unit in "$r/$dir"/*.mount "$r/$dir"/*.automount \
+			"$r/$dir"/*.swap; do
+			[ -f "$unit" ] || continue
+			name=${unit##*/}
+			exists_in_tree "$r/etc/systemd/system/$name" &&
+				continue
+			what=$(sed -n 's/^What=//p' "$unit" | head -n 1)
+			[ -n "$what" ] || continue
+			spec_present "$what" "$ident" "$devdir" "$r" &&
+				continue
+			if mkdir -p "$r/etc/systemd/system" &&
+				ln -s /dev/null \
+					"$r/etc/systemd/system/$name"; then
+				masked=$((masked + 1))
+				echo "UML_BOOT_UNIT_MASKED:$name:$what"
+			fi
+		done
+	done
+	case "$ident" in
+	*PTTYPE=\"gpt\"*) ;;
+	*)
+		for dir in usr/lib/systemd/system-generators \
+			lib/systemd/system-generators; do
+			[ -e "$r/$dir/systemd-gpt-auto-generator" ] ||
+				continue
+			exists_in_tree \
+				"$r/etc/systemd/system-generators/systemd-gpt-auto-generator" &&
+				continue
+			if mkdir -p "$r/etc/systemd/system-generators" &&
+				ln -s /dev/null \
+					"$r/etc/systemd/system-generators/systemd-gpt-auto-generator"; then
+				echo "UML_BOOT_GPT_AUTO_DISABLED"
+			fi
+		done
+		;;
+	esac
+	echo "UML_BOOT_UNITS:disabled=$disabled masked=$masked"
+}
+
+# Every absent-device stall a full image can carry, sanitised on
+# every boot before the guest init reads any of it.
+sanitize_boot_devices() {
+	sanitize_fstab "$1"
+	sanitize_crypttab "$1"
+	sanitize_mount_units "$1"
 }
 
 # Container images ship no serial console login, a locked root, a
@@ -1199,7 +1365,7 @@ fi
 # device on every boot. Runs while /dev is still the ramdisk
 # devtmpfs sanitize_fstab probes, and through the overlay upper
 # (or the direct root) so the edit persists where the guest does.
-sanitize_fstab /newroot
+sanitize_boot_devices /newroot
 # A tree with no /sbin/init (Debian/Ubuntu docker) gets a fallback
 # entry here, while the new root is still writable through the
 # overlay and /dev/null still exists for the writes.
