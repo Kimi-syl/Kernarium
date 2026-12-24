@@ -16,6 +16,8 @@ struct ContentView: View {
     /// mode sets it; the serial console's keyboard is its terminal's focus.
     @State private var framebufferKeyboardVisible = false
     @State private var specialKeysExpanded = false
+    @StateObject private var snippetStore = CommandSnippetStore()
+    @State private var snippetsPresented = false
     @State private var settingsPresented = false
     @State private var switchMenuPresented = false
     /// Whether the window scene fills the screen. Until the view is in a
@@ -169,6 +171,11 @@ struct ContentView: View {
         .sheet(isPresented: $settingsPresented) {
             EmulatorSettingsView()
         }
+        .sheet(isPresented: $snippetsPresented) {
+            CommandSnippetsView(store: snippetStore) { command, run in
+                insertSnippet(command, run: run)
+            }
+        }
         .onAppear {
             serialConsole.startObserving()
             launcher.displayCoveredChanged(guestViewMode != .framebuffer)
@@ -247,6 +254,7 @@ struct ContentView: View {
             }
             displayModeButton
             keyboardButton
+            snippetsButton
             specialKeysRow
         }
     }
@@ -301,6 +309,26 @@ struct ContentView: View {
             identifier: "keyboardButton",
             action: toggleKeyboard
         )
+    }
+
+    private var snippetsButton: some View {
+        floatingIconButton(
+            systemName: "list.bullet.rectangle",
+            accessibilityLabel: "Command snippets",
+            identifier: "snippetsButton"
+        ) {
+            snippetsPresented = true
+        }
+    }
+
+    /// A snippet is typed into the serial console, so that is the view
+    /// it lands in, with the keyboard up to finish or run it.
+    private func insertSnippet(_ command: String, run: Bool) {
+        guestViewMode = .serialConsole
+        serialConsole.sendText(command, run: run)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            serialConsole.becomeFirstResponder()
+        }
     }
 
     private var specialKeysRow: some View {

@@ -57,6 +57,7 @@ final class SerialConsoleController: ObservableObject {
     /// UIKit selection UI.
     @Published var selectionRequest: TerminalTextSelectionRequest?
     private let resizeForwarder: ConsoleResizeForwarder
+    private let inputSink: InputSink
 
     convenience init() {
         self.init(input: { SerialConsoleController.sendToGuest($0) })
@@ -66,6 +67,7 @@ final class SerialConsoleController: ObservableObject {
     /// Creates a console whose input goes to `input` and which does not
     /// observe the runtime until `startObserving()` is called.
     init(input: @escaping InputSink) {
+        inputSink = input
         let forwarder = ConsoleResizeForwarder()
         resizeForwarder = forwarder
         session = InMemoryTerminalSession(
@@ -123,6 +125,18 @@ final class SerialConsoleController: ObservableObject {
         if terminalView === view {
             terminalView = nil
         }
+    }
+
+    /// Types text into the guest, as a command snippet does. Embedded
+    /// newlines are dropped so a snippet cannot run half of itself;
+    /// `run` appends the Enter a keyboard sends.
+    func sendText(_ text: String, run: Bool) {
+        var text = text.filter { $0 != "\n" && $0 != "\r" }
+        guard !text.isEmpty else { return }
+        if run {
+            text += "\r"
+        }
+        inputSink(Data(text.utf8))
     }
 
     func becomeFirstResponder() {
