@@ -42,11 +42,14 @@ final class KernariumUITests: XCTestCase {
         XCTAssertTrue(trayButton.waitForExistence(timeout: 10))
         XCTAssertEqual(trayButton.frame.width, 32, accuracy: 1)
         XCTAssertEqual(trayButton.frame.height, 32, accuracy: 1)
-        XCTAssertFalse(app.buttons["guestPowerButton"].exists)
+        XCTAssertFalse(app.buttons["guestVolumeUpButton"].exists)
+        // Shutdown is a sidebar button while a guest runs; no guest
+        // runs in this test, so it is absent, and power is no longer
+        // hidden in this tray.
+        XCTAssertFalse(app.buttons["sidebarShutdownButton"].exists)
 
         trayButton.tap()
         for identifier in [
-            "guestPowerButton",
             "guestVolumeUpButton",
             "guestVolumeDownButton",
             "guestEscapeButton",
@@ -56,9 +59,12 @@ final class KernariumUITests: XCTestCase {
             XCTAssertTrue(app.buttons[identifier].waitForExistence(timeout: 2))
         }
 
+        XCTAssertFalse(app.buttons["guestPowerButton"].exists)
+
         trayButton.tap()
         XCTAssertTrue(
-            app.buttons["guestPowerButton"].waitForNonExistence(timeout: 2)
+            app.buttons["guestVolumeUpButton"]
+                .waitForNonExistence(timeout: 2)
         )
     }
 

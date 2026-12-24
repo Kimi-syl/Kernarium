@@ -20,6 +20,7 @@ struct ContentView: View {
     @State private var snippetsPresented = false
     @State private var settingsPresented = false
     @State private var switchMenuPresented = false
+    @State private var shutdownConfirmationPresented = false
     /// Whether the window scene fills the screen. Until the view is in a
     /// scene, it is taken to be a window, which is the system's own default.
     @State private var sceneCoversScreen = false
@@ -150,6 +151,21 @@ struct ContentView: View {
         } message: {
             Text(launcher.switchRefusal ?? "")
         }
+        .confirmationDialog(
+            "Shut down guest?",
+            isPresented: $shutdownConfirmationPresented,
+            titleVisibility: .visible
+        ) {
+            Button("Shut Down", role: .destructive) {
+                GuestSpecialKey.power.press()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(
+                "The guest will be asked to power off. "
+                    + "Unsaved work in the guest may be lost."
+            )
+        }
         .ignoresSafeArea(.keyboard)
         .overlay {
             // Over the guest and its controls: the guest is not running.
@@ -251,6 +267,7 @@ struct ContentView: View {
             settingsButton
             if launcher.phase == .running {
                 switchGuestButton
+                shutdownButton
             }
             displayModeButton
             keyboardButton
@@ -266,6 +283,22 @@ struct ContentView: View {
             identifier: "switchGuestButton"
         ) {
             switchMenuPresented = true
+        }
+    }
+
+    /// Shutting down sits in the sidebar, not the special-keys tray:
+    /// it is a guest lifecycle action like switching, and the tray
+    /// hid it behind an expand tap. The confirmation guards against
+    /// a fat-finger next to the other sidebar buttons; confirming
+    /// presses the same power key (plus serial poweroff for guests
+    /// with no acpid) the tray button used to.
+    private var shutdownButton: some View {
+        floatingIconButton(
+            systemName: "power",
+            accessibilityLabel: "Shut down guest",
+            identifier: "sidebarShutdownButton"
+        ) {
+            shutdownConfirmationPresented = true
         }
     }
 
@@ -334,7 +367,10 @@ struct ContentView: View {
     private var specialKeysRow: some View {
         HStack(spacing: FloatingControlMetrics.spacing) {
             if specialKeysExpanded {
-                ForEach(GuestSpecialKey.allCases) { key in
+                // Power lives in the sidebar now, not this tray.
+                ForEach(
+                    GuestSpecialKey.allCases.filter { $0 != .power }
+                ) { key in
                     specialKeyButton(key)
                 }
                 .transition(.move(edge: .trailing).combined(with: .opacity))
