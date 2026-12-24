@@ -92,8 +92,9 @@ def base_entries(machine: int) -> list[tuple[str, int, bytes, tuple[int, int]]]:
         (".", 0o040700, b"", (0, 0)),
         ("bin", directory, b"", (0, 0)),
         ("bin/busybox", 0o104755, elf(machine), (0, 0)),
+        ("bin/kernarium-resize-agent", program, elf(machine), (0, 0)),
     ]
-    for applet in ("[", "cp", "echo", "mkdir", "mount", "printf", "sh", "sleep", "sync", "umount"):
+    for applet in ("[", "cat", "cp", "echo", "gunzip", "ln", "mkdir", "mount", "mv", "printf", "rm", "rmdir", "sed", "sh", "sleep", "sync", "tar", "umount", "unxz"):
         entries.append((f"bin/{applet}", link, b"busybox", (0, 0)))
     entries += [
         ("dev", directory, b"", (0, 0)),

@@ -77,7 +77,7 @@ done
 chmod 0755 "$staging/bin/kernarium-resize-agent"
 install -m 0644 "$target/etc/passwd" "$staging/etc/passwd"
 install -m 0600 "$target/etc/shadow" "$staging/etc/shadow"
-for applet in sh cp echo mkdir mount printf sleep sync umount [ cat gunzip ln rm tar unxz; do
+for applet in sh cp echo mkdir mount printf sleep sync umount [ cat gunzip ln mv rm rmdir sed tar unxz; do
 	ln -s busybox "$staging/bin/$applet"
 done
 ln -s ../bin/busybox "$staging/sbin/blkid"

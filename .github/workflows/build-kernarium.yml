@@ -17,11 +17,59 @@ permissions:
   actions: read
 
 concurrency:
-  group: build-kernarium-${{ github.run_id }}
+  group: build-kernarium
   cancel-in-progress: false
 
 jobs:
+  # The boot base carries the BusyBox applets guest /init unpacks
+  # tar/docker archives with (tar/unxz/gunzip/mv/rmdir/sed) and the
+  # console resize agent. The previously pinned artifact predates
+  # archive guests and has none of them, so every tar/docker guest
+  # failed first-boot unpack; build the base from this checkout
+  # instead of pinning an old run's artifact.
+  boot-base:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Install boot-base host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison bzip2 cpio curl file flex gzip \
+            libssl-dev make patch perl python3 rsync tar unzip wget
+          for cmd in cpio curl gzip make python3 sha256sum tar; do
+            command -v "$cmd" >/dev/null || { echo "missing: $cmd"; exit 1; }
+          done
+          [ "$(uname -m)" = aarch64 ] || { echo "not arm64"; exit 1; }
+      - name: Build boot base (BusyBox tar applets + resize agent)
+        run: |
+          tools/rootfs/starter/build-all.sh \
+            --work "$RUNNER_TEMP/boot-base-work" \
+            --output "$RUNNER_TEMP/boot-base-output" \
+            --product boot-base-aarch64
+          ls -lh "$RUNNER_TEMP/boot-base-output"
+      - name: Verify archive applets are in the boot base
+        run: |
+          set -eu
+          listing=$(gzip -dc "$RUNNER_TEMP/boot-base-output/uml-boot-base-aarch64.cpio.gz" | cpio -it 2>/dev/null)
+          for applet in bin/tar bin/unxz bin/gunzip bin/cat bin/ln \
+              bin/mv bin/rm bin/rmdir bin/sed bin/kernarium-resize-agent; do
+            printf '%s\n' "$listing" | grep -qx "\./$applet\|$applet" \
+              || { echo "boot base is missing $applet"; exit 1; }
+            echo "ok $applet"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uml-boot-base-aarch64
+          path: ${{ runner.temp }}/boot-base-output/uml-boot-base-aarch64.cpio.gz
+          if-no-files-found: error
+          retention-days: 90
+
   build:
+    needs: boot-base
     # Xcode 27 / iOS 26 SDK runner (deployment target is iOS 26.0).
     runs-on: xcode-27
     timeout-minutes: 360
@@ -34,12 +82,13 @@ jobs:
         with:
           fetch-depth: 1
 
+      # This run's boot base (boot-base job), not a pinned old run:
+      # the pinned base has no tar applets, so archive guests
+      # cannot unpack. Same-run download needs no token.
       - uses: actions/download-artifact@v4
         with:
           name: uml-boot-base-aarch64
           path: .build/rootfs/starter-20261205-boot-base-r1
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          run-id: 51023448223
       - name: Sync boot base descriptor to built archive
         run: |
           python3 - <<'PYEOF'

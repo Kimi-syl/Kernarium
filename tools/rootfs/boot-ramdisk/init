@@ -675,6 +675,24 @@ unpack_archive_rootfs() {
 		return 0
 	fi
 	echo "UML_BOOT_TAR_UNPACK:$identity"
+	# The unpack runs through BusyBox applets the boot base must
+	# carry (tar with seamless gz/xz, plus mv/rmdir for hoisting a
+	# wrapped tree). A base built before archive guests has none of
+	# them; name that instead of failing as a corrupt archive.
+	for applet in tar mv rmdir; do
+		[ -x "/bin/$applet" ] ||
+			fail "boot base has no $applet applet; rebuild the boot base (archive guests need tar/unxz/gunzip/mv/rmdir)"
+	done
+	case "$root_format" in
+	xz)
+		[ -x /bin/unxz ] ||
+			fail "boot base has no unxz applet; rebuild the boot base"
+		;;
+	gz)
+		[ -x /bin/gunzip ] ||
+			fail "boot base has no gunzip applet; rebuild the boot base"
+		;;
+	esac
 	printf '%s\n' "$identity" >"$in_progress" ||
 		fail "cannot record the unpack in progress"
 	sync
