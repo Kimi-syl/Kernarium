@@ -27,7 +27,7 @@ nonisolated enum MesaShaderCache {
     /// The cache's size limit, in MiB, and whether Mesa keeps it in its
     /// database format (`MESA_DISK_CACHE_DATABASE`, a few large files) or one
     /// file per entry.
-    static let limitMiB = 64
+    static let limitMiB = 256
     static let usesDatabase = false
 
     enum Outcome: Equatable {

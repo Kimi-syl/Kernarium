@@ -30,7 +30,7 @@ namespace uml::gpu {
 /* The cache's size limit, in MiB, and whether Mesa keeps it in its database
  * format (`MESA_DISK_CACHE_DATABASE`, a few large files) or one file per
  * entry. */
-inline constexpr std::uint64_t mesa_shader_cache_limit_mib = 64;
+inline constexpr std::uint64_t mesa_shader_cache_limit_mib = 256;
 inline constexpr bool mesa_shader_cache_uses_database = false;
 
 struct MesaShaderCacheOutcome final {

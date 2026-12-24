@@ -78,6 +78,25 @@ struct EmulatorSettingsView: View {
         NavigationStack {
             Form {
                 Section("Hardware") {
+                    Button {
+                        configuration.applyGamingPreset(
+                            maximumVCPUCount: maximumVCPUCount
+                        )
+                    } label: {
+                        Label(
+                            "Gaming preset (Steam/GPU)",
+                            systemImage: "gamecontroller"
+                        )
+                    }
+                    .accessibilityIdentifier("gamingPresetButton")
+
+                    Text(
+                        "Point resolution, auto-resize, 4 vCPUs and "
+                            + "default RAM, leaving the GPU budget headroom."
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+
                     Toggle("Retina mode", isOn: $configuration.retinaMode)
                         .accessibilityIdentifier("retinaModeToggle")
 

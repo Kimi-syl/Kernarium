@@ -359,6 +359,25 @@ struct EmulatorConfiguration: Equatable {
         )
     }
 
+    /// Gaming/Steam tuning: render at point resolution (a quarter of the
+    /// Retina pixels), follow the view size, and use four vCPUs with the
+    /// default RAM for that count, which leaves the host GPU budget its
+    /// headroom instead of shrinking it to the floor.
+    mutating func applyGamingPreset(
+        maximumVCPUCount: Int,
+        bound: GuestMemoryBound = EmulatorConfiguration.systemGuestMemoryBound,
+        defaultGuestMemory: DefaultGuestMemory =
+            EmulatorConfiguration.systemDefaultGuestMemory
+    ) {
+        retinaMode = false
+        autoResizeGuest = true
+        vCPUCount = min(4, max(1, maximumVCPUCount))
+        guestMemoryMiB = min(
+            defaultGuestMemory(vCPUCount),
+            maximumGuestMemoryMiB(vCPUCount: vCPUCount, bound: bound)
+        )
+    }
+
     func save(defaults: UserDefaults = .standard) {
         defaults.set(vCPUCount, forKey: Key.vCPUCount)
         // A zero is not a size: it is the maximum where no size fits

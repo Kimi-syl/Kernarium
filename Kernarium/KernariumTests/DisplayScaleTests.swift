@@ -35,3 +35,22 @@ struct DisplayScaleTests {
         #expect((off.width, off.height, off.dotsPerInch) == (390, 700, 160))
     }
 }
+
+@MainActor
+struct GamingPresetTests {
+    @Test func presetFavoursGpuHeadroom() {
+        var configuration = EmulatorConfiguration(
+            vCPUCount: 8, guestMemoryMiB: 4096, overlaySizeGiB: 8,
+            androidDiskSizeGiB: 8, rootfsFilename: "x.erofs",
+            retinaMode: true, autoResizeGuest: false,
+            androidBootMode: .automatic)
+        configuration.applyGamingPreset(
+            maximumVCPUCount: 8,
+            bound: { _ in 4096 },
+            defaultGuestMemory: { _ in 3072 })
+        #expect(configuration.retinaMode == false)
+        #expect(configuration.autoResizeGuest == true)
+        #expect(configuration.vCPUCount == 4)
+        #expect(configuration.guestMemoryMiB == 3072)
+    }
+}
