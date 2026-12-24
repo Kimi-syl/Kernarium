@@ -1143,9 +1143,13 @@ install_power_helper() {
 # re-unpacking. The manager itself is overwritten (it is ours);
 # service definitions under /etc/kernarium/services/ are the
 # guest's and are never touched beyond seeding disabled examples.
-# A `service` symlink is added only when the tree carries no real
-# service command of its own (Debian's init-system-helpers one
-# would win, and its init.d scripts work through it already).
+# The manager is also linked as /usr/local/sbin/service on every
+# boot, shadowing a real service command the tree may carry
+# (Kali's sysvinit-utils one reads `service list` as a service
+# named "list"): the fallback init exports /usr/local/sbin first
+# in PATH, and nothing is lost, as init.d scripts pass through.
+# /usr/sbin/service itself is never touched, and a foreign
+# /usr/local/sbin/service is kept rather than clobbered.
 install_service_manager() {
 	mkdir -p /newroot/usr/local/sbin \
 		/newroot/etc/kernarium/services/enabled.d 2>/dev/null || return 0
@@ -1181,6 +1185,7 @@ install_service_manager() {
 		usage() {
 			cat <<'USAGE'
 		usage: service list
+		       service --status-all
 		       service <name> start|stop|restart|status|enable|disable|logs
 		A service is /etc/kernarium/services/<name>.conf, or an existing
 		/etc/init.d/<name> script when no conf exists. enable starts it at
@@ -1554,7 +1559,10 @@ install_service_manager() {
 		}
 
 		case "$1" in
-		list | ls | '')
+		'')
+			usage
+			;;
+		list | ls | --status-all)
 			list_services
 			;;
 		_boot) boot_services ;;
@@ -1592,13 +1600,48 @@ install_service_manager() {
 		esac
 	KSVC_EOF
 	chmod 0755 /newroot/usr/local/sbin/kernarium-service 2>/dev/null || true
-	if ! tree_has_program /newroot /usr/sbin/service &&
-		! tree_has_program /newroot /sbin/service &&
-		! tree_has_program /newroot /usr/bin/service &&
-		{ [ ! -e /newroot/usr/local/sbin/service ] ||
-			[ -L /newroot/usr/local/sbin/service ]; }; then
-		ln -sf kernarium-service /newroot/usr/local/sbin/service 2>/dev/null || true
+	# Shadow a real service command via PATH precedence (the
+	# fallback init puts /usr/local/sbin first), never by
+	# overwriting it. Ours is a symlink to the manager or a copy
+	# carrying its marker comment; anything else at that path is
+	# the guest's own and stays.
+	shadow=/newroot/usr/local/sbin/service
+	ours=
+	if [ -e "$shadow" ] || [ -L "$shadow" ]; then
+		if [ "$shadow" -ef /newroot/usr/local/sbin/kernarium-service ]; then
+			ours=1
+		elif [ -f "$shadow" ] && [ ! -L "$shadow" ]; then
+			while IFS= read -r line; do
+				case "$line" in
+				'# kernarium-service:'*)
+					ours=1
+					break
+					;;
+				'#!'*) ;;
+				*) break ;;
+				esac
+			done <"$shadow"
+		fi
 	fi
+	if { [ ! -e "$shadow" ] && [ ! -L "$shadow" ]; } || [ -n "$ours" ]; then
+		ln -sf kernarium-service "$shadow" 2>/dev/null || true
+		echo "UML_BOOT_SERVICE:shadowed"
+	else
+		echo "UML_BOOT_SERVICE:kept-foreign"
+	fi
+	# A login shell may rebuild PATH (login.defs, shell rc) and
+	# drop the fallback init's ordering; put /usr/local/sbin
+	# back in front for sh/bash login shells. Ours by name,
+	# rewritten each boot like the manager.
+	mkdir -p /newroot/etc/profile.d 2>/dev/null || true
+	cat >/newroot/etc/profile.d/kernarium-path.sh <<-'EOF' 2>/dev/null || true
+		# kernarium: /usr/local/sbin first, so the service manager
+		# shadows a real service command (init.d passes through).
+		case "$PATH" in
+		/usr/local/sbin:*) ;;
+		*) PATH=/usr/local/sbin:$PATH; export PATH ;;
+		esac
+	EOF
 	# Disabled examples: copy one to <name>.conf, edit, then
 	# `service <name> enable` to start it at boot.
 	if [ ! -e /newroot/etc/kernarium/services/sshd.conf.example ]; then

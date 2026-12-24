@@ -31,8 +31,10 @@ tree has it, else a fallback init it installs at
 `/usr/local/libexec/kernarium-init` (`UML_BOOT_ENTRY_FALLBACK:<entry>`): a root
 shell on the serial console with working poweroff/reboot, until the guest
 installs a real init. That guest also gets a small service manager
-(`kernarium-service`, linked as `service` when the tree has no real one) on
-every boot: definitions in `/etc/kernarium/services/<name>.conf` (foreground
+(`kernarium-service`, also linked as `/usr/local/sbin/service` shadowing any
+real `service` command via PATH precedence -- `UML_BOOT_SERVICE:shadowed`, or
+`kept-foreign` when that path holds the guest's own file; init.d scripts pass
+through, so nothing is lost) on every boot: definitions in `/etc/kernarium/services/<name>.conf` (foreground
 `command=`, optional `user=`/`workdir=`/`env_file=`/`respawn=`/`depends=`) or
 an existing `/etc/init.d/<name>` script, `service <name>
 start|stop|restart|status|enable|disable|logs`, enabled services started in
