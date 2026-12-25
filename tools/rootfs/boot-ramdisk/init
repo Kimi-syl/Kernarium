@@ -937,6 +937,75 @@ ensure_resolver() {
 	fi
 }
 
+# Enable serial-getty on ttyS0 with root autologin in a systemd
+# tree. This runs at first unpack and again on every later boot of
+# a cached archive guest: an image that ships no init (Kali docker)
+# has no systemd at unpack time, so the first-unpack fixup finds no
+# serial-getty@.service to enable, and when the guest later installs
+# systemd itself nothing ever creates the wants link or the
+# autologin drop-in -- the guest then boots to a getty on tty1
+# behind a framebuffer with no display manager, and no usable
+# login. Idempotent and write-only-when-missing, so a drop-in the
+# owner edited is never clobbered and a settled guest's overlay is
+# not churned. $1 is the tree.
+ensure_serial_getty() {
+	local r=$1 unit_dir agetty candidate wants dropin changed=0
+	unit_dir=
+	for candidate in usr/lib/systemd/system lib/systemd/system; do
+		if exists_in_tree "$r/$candidate/serial-getty@.service"; then
+			unit_dir=$candidate
+			break
+		fi
+	done
+	[ -n "$unit_dir" ] || return 0
+	agetty=
+	for candidate in sbin/agetty usr/sbin/agetty usr/bin/agetty bin/agetty; do
+		if exists_in_tree "$r/$candidate"; then
+			agetty=/$candidate
+			break
+		fi
+	done
+	wants=$r/etc/systemd/system/getty.target.wants/serial-getty@ttyS0.service
+	if ! exists_in_tree "$wants"; then
+		if mkdir -p "$r/etc/systemd/system/getty.target.wants"; then
+			ln -sf "/$unit_dir/serial-getty@.service" "$wants" &&
+				changed=1 ||
+				echo "UML_BOOT_FIXUP_WARN:serial-getty-link"
+		else
+			echo "UML_BOOT_FIXUP_WARN:serial-getty-wants"
+		fi
+	fi
+	dropin=$r/etc/systemd/system/serial-getty@ttyS0.service.d
+	if [ -n "$agetty" ] && [ ! -f "$dropin/autologin.conf" ] &&
+		mkdir -p "$dropin"; then
+		printf '[Service]\nExecStart=\nExecStart=-%s --autologin root -L %%I 115200 %s\n' \
+			"$agetty" "$term" \
+			>"$dropin/autologin.conf" && changed=1 ||
+			echo "UML_BOOT_FIXUP_WARN:serial-getty-autologin"
+	fi
+	# The stock unit BindsTo dev-ttyS0.device, which only becomes
+	# active once udev processes the tty. A guest whose udev is
+	# absent or half-configured (an interrupted apt install is
+	# exactly that) waits out the device timeout and the getty
+	# dependency-fails, even though the devtmpfs node agetty opens
+	# has existed since before switch_root. Reset the device
+	# dependency so agetty opens the node directly.
+	if [ ! -f "$dropin/kernarium-device.conf" ] &&
+		mkdir -p "$dropin"; then
+		printf '[Unit]\nBindsTo=\nAfter=\n' \
+			>"$dropin/kernarium-device.conf" && changed=1 ||
+			echo "UML_BOOT_FIXUP_WARN:serial-getty-device"
+	fi
+	# Root may log in on the serial console.
+	if [ -f "$r/etc/securetty" ] && [ ! -L "$r/etc/securetty" ] &&
+		! file_has_line "$r/etc/securetty" ttyS0; then
+		printf 'ttyS0\n' >>"$r/etc/securetty" && changed=1 ||
+			echo "UML_BOOT_FIXUP_WARN:securetty"
+	fi
+	[ "$changed" = 1 ] && echo "UML_BOOT_SERIAL_GETTY:ensured"
+	return 0
+}
+
 # Container images ship no serial console login, a locked root, a
 # cloned machine identity and sometimes an fstab and resolver for a
 # network that is not here. Fix that once, at first unpack, guarded by
@@ -945,16 +1014,9 @@ ensure_resolver() {
 # unpacked tree. The console this enables is root autologin, matching
 # the starter images: the guest is the owner's own machine.
 fixup_container_rootfs() {
-	local r=$1 unit_dir agetty getty line rest field seen candidate
+	local r=$1 agetty getty line rest field seen candidate
 	sanitize_inittab "$r"
-	# systemd: enable serial-getty on ttyS0 with root autologin.
-	unit_dir=
-	for candidate in usr/lib/systemd/system lib/systemd/system; do
-		if exists_in_tree "$r/$candidate/serial-getty@.service"; then
-			unit_dir=$candidate
-			break
-		fi
-	done
+	ensure_serial_getty "$r"
 	agetty=
 	for candidate in sbin/agetty usr/sbin/agetty usr/bin/agetty bin/agetty; do
 		if exists_in_tree "$r/$candidate"; then
@@ -962,22 +1024,6 @@ fixup_container_rootfs() {
 			break
 		fi
 	done
-	if [ -n "$unit_dir" ]; then
-		if mkdir -p "$r/etc/systemd/system/getty.target.wants"; then
-			ln -sf "/$unit_dir/serial-getty@.service" \
-				"$r/etc/systemd/system/getty.target.wants/serial-getty@ttyS0.service" ||
-				echo "UML_BOOT_FIXUP_WARN:serial-getty-link"
-		else
-			echo "UML_BOOT_FIXUP_WARN:serial-getty-wants"
-		fi
-		if [ -n "$agetty" ] &&
-			mkdir -p "$r/etc/systemd/system/serial-getty@ttyS0.service.d"; then
-			printf '[Service]\nExecStart=\nExecStart=-%s --autologin root -L %%I 115200 %s\n' \
-				"$agetty" "$term" \
-				>"$r/etc/systemd/system/serial-getty@ttyS0.service.d/autologin.conf" ||
-				echo "UML_BOOT_FIXUP_WARN:serial-getty-autologin"
-		fi
-	fi
 	# OpenRC and friends: an inittab respawn line for ttyS0.
 	if [ -f "$r/etc/inittab" ] && [ ! -L "$r/etc/inittab" ] &&
 		! file_has_prefix "$r/etc/inittab" 'ttyS0:'; then
@@ -1002,13 +1048,8 @@ fixup_container_rootfs() {
 				echo "UML_BOOT_FIXUP_WARN:inittab-getty"
 		fi
 	fi
-	# Root may log in on the serial console, with no password if the
+	# Root logs in on the serial console with no password if the
 	# image locked the account. A real password hash is left alone.
-	if [ -f "$r/etc/securetty" ] && [ ! -L "$r/etc/securetty" ] &&
-		! file_has_line "$r/etc/securetty" ttyS0; then
-		printf 'ttyS0\n' >>"$r/etc/securetty" ||
-			echo "UML_BOOT_FIXUP_WARN:securetty"
-	fi
 	if [ -f "$r/etc/shadow" ] && [ ! -L "$r/etc/shadow" ]; then
 		while IFS= read -r line || [ -n "$line" ]; do
 			case "$line" in
@@ -1970,6 +2011,12 @@ unpack_archive_rootfs() {
 		# commented out.
 		sanitize_inittab /state/upper
 		sanitize_fstab /state/upper
+		# A guest that installed systemd after first unpack
+		# (Kali docker plus apt) never got a serial getty from
+		# the first-unpack fixup, which ran before systemd
+		# existed in the tree. Ensure it on every boot; the
+		# check is write-only-when-missing.
+		ensure_serial_getty /state/upper
 		echo "UML_BOOT_TAR_CACHED:$identity"
 		return 0
 	fi
