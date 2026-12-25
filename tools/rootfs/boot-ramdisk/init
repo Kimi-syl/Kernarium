@@ -1724,8 +1724,9 @@ install_service_manager() {
 # console: runtime mounts, the user network's fixed lease when the
 # image carries a tool to set it, a root shell on the serial
 # console, and poweroff/reboot through the helpers above. It lives
-# outside /sbin so installing a real init later is not blocked, and
-# resolve_entry stops choosing it once one exists.
+# outside /sbin so installing a real init later is not blocked;
+# resolve_entry forces it for docker guests regardless (see there)
+# and stops choosing it for other guests once a real init exists.
 install_fallback_init() {
 	mkdir -p /newroot/usr/local/libexec 2>/dev/null || return 1
 	cat >/newroot/usr/local/libexec/kernarium-init <<-'EOF' 2>/dev/null || return 1
@@ -1823,7 +1824,7 @@ install_fallback_init() {
 		}
 		trap power_off USR1 TERM
 		trap reboot_guest USR2 INT
-		echo "kernarium: no init in this image; fallback init, root shell"
+		echo "kernarium: simplified init, root shell"
 		echo "kernarium: service list, service <name> start|stop|status|enable; poweroff/reboot work"
 		# Enabled services start in the background: a hanging one
 		# must not delay the shell (UML_BOOT_SERVICES: in the log).
@@ -1891,19 +1892,47 @@ configure_fallback_network() {
 	esac
 }
 
-# Choose what switch_root execs when the entry is /sbin/init but the
-# tree does not carry one. An explicit entry naming anything else is
-# the caller's and is left to fail loudly if it is missing. A tree
-# with systemd but no /sbin/init symlink boots systemd directly;
-# a tree with only a shell (Debian/Ubuntu docker) gets the fallback
-# init above, or the shell itself when even that cannot be written.
-# This runs on every boot, so guests unpacked before it existed --
-# whose cached upper layer holds the half-built tree -- are fixed
-# without re-unpacking, and a guest that later installs a real init
-# boots that instead.
+# Choose what switch_root execs when the entry is /sbin/init. An
+# explicit entry naming anything else is the caller's and is left
+# to fail loudly if it is missing.
+#
+# A docker guest always boots the simplified fallback init, even
+# when apt later installs systemd into the tree: a docker image
+# carries no init contract, and the systemd it acquires as a
+# package dependency boots to a tty1 getty behind a framebuffer
+# with no display manager -- no usable login, and a serial getty
+# that dependency-fails while udev is half-configured. The
+# simplified init guarantees the serial root shell and the
+# kernarium-service manager instead; packages expecting systemd
+# (dbus, timers, systemctl) do not run, which is the trade a
+# container guest already made. An owner who wants the tree's own
+# init anyway touches /etc/kernarium/use-system-init in the guest.
+# Tar and full-image guests keep their own init: a rootfs tarball
+# can be a full system whose systemd and graphical target are the
+# point.
+#
+# Otherwise, when the tree carries no /sbin/init: a tree with
+# systemd but no /sbin/init symlink boots systemd directly; a tree
+# with only a shell gets the fallback init above, or the shell
+# itself when even that cannot be written. This runs on every
+# boot, so guests unpacked before it existed -- whose cached upper
+# layer holds the half-built tree -- are fixed without
+# re-unpacking.
 resolve_entry() {
 	local candidate
 	[ "$entry" = /sbin/init ] || return 0
+	if [ "$root_type" = docker ] &&
+		! exists_in_tree /newroot/etc/kernarium/use-system-init &&
+		tree_has_program /newroot /bin/sh; then
+		if install_fallback_init; then
+			entry=/usr/local/libexec/kernarium-init
+		else
+			entry=/bin/sh
+		fi
+		echo "UML_BOOT_ENTRY:forced-simplified-init"
+		configure_fallback_network
+		return 0
+	fi
 	tree_has_program /newroot /sbin/init && return 0
 	for candidate in /usr/lib/systemd/systemd /lib/systemd/systemd \
 		/sbin/openrc-init /usr/sbin/openrc-init; do

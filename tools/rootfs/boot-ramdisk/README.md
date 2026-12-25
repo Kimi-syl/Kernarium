@@ -25,12 +25,22 @@ it. Keep payloads small: the whole initrd sits in boot memory during unpack.
 [`init`](init) mounts devtmpfs/proc/sysfs and the root image, installs `/payload`,
 and `switch_root`s into the entry as PID 1 (`UML_BOOT_SWITCH_ROOT:<entry>` or
 `UML_BOOT_ERROR:<reason>`). It owns the `/boot.env` keys and defaults (unknown
-keys fail). When the entry is `/sbin/init` but the tree carries none (Debian
-and Ubuntu container images ship no init), it boots systemd directly if the
-tree has it, else a fallback init it installs at
-`/usr/local/libexec/kernarium-init` (`UML_BOOT_ENTRY_FALLBACK:<entry>`): a root
-shell on the serial console with working poweroff/reboot, until the guest
-installs a real init. That guest also gets a small service manager
+keys fail). A docker guest always boots the simplified fallback init it
+installs at `/usr/local/libexec/kernarium-init`
+(`UML_BOOT_ENTRY:forced-simplified-init`), even if the guest later installs
+systemd: a docker image carries no init contract, and the acquired systemd
+boots to a tty1 getty behind a blank framebuffer with no usable login. The
+trade is that packages expecting systemd (dbus, timers, `systemctl`) do not
+run; touching `/etc/kernarium/use-system-init` in the guest opts back into
+the tree's own init. Tar and full-image guests keep their own init. When the
+entry is `/sbin/init` but the tree carries none (Debian and Ubuntu container
+images ship no init), it boots systemd directly if the tree has it, else the
+same fallback init (`UML_BOOT_ENTRY_FALLBACK:<entry>`): a root shell on the
+serial console with working poweroff/reboot. A cached archive guest that
+installs systemd after first unpack also gets `serial-getty@ttyS0` enabled
+with root autologin on every boot (`UML_BOOT_SERIAL_GETTY:ensured` when
+written), with the stock unit's `dev-ttyS0.device` dependency reset so
+agetty opens the devtmpfs node even while udev is half-configured. That guest also gets a small service manager
 (`kernarium-service`, also linked as `/usr/local/sbin/service` shadowing any
 real `service` command via PATH precedence -- `UML_BOOT_SERVICE:shadowed`, or
 `kept-foreign` when that path holds the guest's own file; init.d scripts pass
