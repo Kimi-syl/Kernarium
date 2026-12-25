@@ -21,6 +21,10 @@ struct ContentView: View {
     @State private var settingsPresented = false
     @State private var switchMenuPresented = false
     @State private var shutdownConfirmationPresented = false
+    /// A shutdown ask the guest has not answered within the bound:
+    /// the escalation offer (force stop, or keep waiting).
+    @State private var shutdownEscalationPresented = false
+    @State private var shutdownWatch: Task<Void, Never>?
     /// Whether the window scene fills the screen. Until the view is in a
     /// scene, it is taken to be a window, which is the system's own default.
     @State private var sceneCoversScreen = false
@@ -157,13 +161,38 @@ struct ContentView: View {
             titleVisibility: .visible
         ) {
             Button("Shut Down", role: .destructive) {
-                GuestSpecialKey.power.press()
+                askShutdown()
+            }
+            Button("Force Stop Guest", role: .destructive) {
+                forceStopGuest()
             }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(
-                "The guest will be asked to power off. "
-                    + "Unsaved work in the guest may be lost."
+                "The guest will be asked to power off. If it does not "
+                    + "answer, force stop writes its storage back and "
+                    + "stops it from the host, keeping its disk. "
+                    + "Unsaved work in the guest may be lost either way."
+            )
+        }
+        .alert(
+            "Guest has not shut down",
+            isPresented: $shutdownEscalationPresented
+        ) {
+            Button("Force Stop Guest", role: .destructive) {
+                forceStopGuest()
+            }
+            Button("Keep Waiting") {
+                watchShutdown()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(
+                "The guest did not answer the power key or the serial "
+                    + "poweroff request. Force stop writes its storage "
+                    + "back and stops it from the host, keeping its "
+                    + "disk; unsaved work in the guest may be lost, "
+                    + "and booting another guest may need a relaunch."
             )
         }
         .ignoresSafeArea(.keyboard)
@@ -246,6 +275,11 @@ struct ContentView: View {
             launcher.displayCoveredChanged(mode != .framebuffer)
         }
         .onChange(of: launcher.phase) { _, phase in
+            if phase != .running {
+                shutdownWatch?.cancel()
+                shutdownWatch = nil
+                shutdownEscalationPresented = false
+            }
             GuestPictureInPicture.shared.guestRunningChanged(phase == .running)
             // Nothing is left to type into, and the keyboard would cover
             // the notice.
@@ -429,6 +463,40 @@ struct ContentView: View {
 
     /// Raises or puts away the keyboard of the view on screen, so typed
     /// text reaches what the user is looking at.
+    /// Asks the guest to power off (power key plus serial poweroff),
+    /// then watches for a bounded time. A guest with no serial shell
+    /// and a logind that never sees the power key -- a half-configured
+    /// udev leaves the virtio keyboard untagged, so logind ignores it
+    /// -- would otherwise leave killing the app as the only exit;
+    /// the watch offers a host force stop instead.
+    private func askShutdown() {
+        GuestSpecialKey.power.press()
+        watchShutdown()
+    }
+
+    private func watchShutdown() {
+        shutdownWatch?.cancel()
+        shutdownWatch = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(20))
+            guard !Task.isCancelled, launcher.phase == .running else {
+                return
+            }
+            shutdownEscalationPresented = true
+        }
+    }
+
+    /// Stops the guest from the host: storage write-back first, then
+    /// the runtime stop (`EmulatorLauncher.stop`), so the overlay
+    /// survives and the app does not have to be killed. A host stop
+    /// can leave the process unable to start another run, which the
+    /// ended notice and a relaunch cover.
+    private func forceStopGuest() {
+        shutdownWatch?.cancel()
+        shutdownWatch = nil
+        KernariumLog.shared.record("force stop guest requested")
+        launcher.stop()
+    }
+
     private func toggleKeyboard() {
         switch guestViewMode {
         case .framebuffer:
